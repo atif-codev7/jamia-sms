@@ -5,7 +5,15 @@ import pandas as pd
 import requests
 import streamlit as st
 
-API_URL = os.getenv("JAMIA_API_URL", "http://127.0.0.1:8000")
+def _normalize_base_url(raw: str) -> str:
+    cleaned = raw.strip().rstrip("/")
+    if cleaned and not cleaned.startswith(("http://", "https://")):
+        cleaned = f"https://{cleaned}"
+    return cleaned
+
+
+API_URL = _normalize_base_url(os.getenv("JAMIA_API_URL", "http://127.0.0.1:8000"))
+PUBLIC_API_URL = _normalize_base_url(os.getenv("PUBLIC_API_URL", API_URL))
 
 st.set_page_config(
     page_title="Jamia Hamdard CSE — Academic Management System",
@@ -116,41 +124,27 @@ with st.sidebar:
         st.markdown("#### ⚡ 1-Click Viva Demo Login")
         st.caption("One-touch authentication without typing passwords:")
 
-        if st.button("👨‍🏫 Faculty (Ms. Gautami Tripathi)", use_container_width=True):
-            r = requests.post(
-                f"{API_URL}/auth/login",
-                json={"username": "faculty", "password": "faculty123"},
-            )
-            if r.status_code == 200:
-                st.session_state.auth = r.json()
-                st.rerun()
-
-        if st.button("🎓 Aarav Sharma (Eligible Student)", use_container_width=True):
-            r = requests.post(
-                f"{API_URL}/auth/login",
-                json={"username": "aarav", "password": "student123"},
-            )
-            if r.status_code == 200:
-                st.session_state.auth = r.json()
-                st.rerun()
-
-        if st.button("⚠️ Diya Patel (Shortage / Debarred)", use_container_width=True):
-            r = requests.post(
-                f"{API_URL}/auth/login",
-                json={"username": "diya", "password": "student123"},
-            )
-            if r.status_code == 200:
-                st.session_state.auth = r.json()
-                st.rerun()
-
-        if st.button("🆕 Rohan Verma (New Student)", use_container_width=True):
-            r = requests.post(
-                f"{API_URL}/auth/login",
-                json={"username": "rohan", "password": "student123"},
-            )
-            if r.status_code == 200:
-                st.session_state.auth = r.json()
-                st.rerun()
+        demo_accounts = [
+            ("👨‍🏫 Faculty (Ms. Gautami Tripathi)", "faculty", "faculty123"),
+            ("🎓 Aarav Sharma (Eligible Student)", "aarav", "student123"),
+            ("⚠️ Diya Patel (Shortage / Debarred)", "diya", "student123"),
+            ("🆕 Rohan Verma (New Student)", "rohan", "student123"),
+        ]
+        for label, demo_user, demo_pw in demo_accounts:
+            if st.button(label, use_container_width=True):
+                try:
+                    r = requests.post(
+                        f"{API_URL}/auth/login",
+                        json={"username": demo_user, "password": demo_pw},
+                        timeout=15,
+                    )
+                    if r.status_code == 200:
+                        st.session_state.auth = r.json()
+                        st.rerun()
+                    else:
+                        st.error(r.json().get("detail", "Demo login failed."))
+                except requests.exceptions.RequestException:
+                    st.error(f"Cannot reach FastAPI backend at `{API_URL}`. Please wait a few seconds and retry.")
 
         st.divider()
         st.info(
@@ -175,14 +169,15 @@ if not st.session_state.auth:
                 res = requests.post(
                     f"{API_URL}/auth/login",
                     json={"username": username, "password": password},
+                    timeout=15,
                 )
                 if res.status_code == 200:
                     st.session_state.auth = res.json()
                     st.rerun()
                 else:
                     st.error(res.json().get("detail", "Login failed. Check credentials."))
-            except requests.exceptions.ConnectionError:
-                st.error("Cannot connect to FastAPI backend. Ensure uvicorn is running on port 8000.")
+            except requests.exceptions.RequestException:
+                st.error(f"Cannot connect to FastAPI backend at `{API_URL}`.")
 
 
 # =====================================================================
@@ -948,30 +943,53 @@ elif st.session_state.auth["role"] == "faculty":
         col_w1, col_w2 = st.columns([1, 1])
 
         with col_w1:
-            st.markdown("### 🌐 Connect Your Real Phone (Meta WhatsApp Cloud API / ngrok)")
-            st.markdown(
-                """
-                Follow these 3 simple steps to chat with the AI from **your physical WhatsApp on your smartphone**:
-
-                **Step 1: Start the public tunnel**
-                Run in terminal:
-                ```bash
-                ngrok http 8000
-                ```
-
-                **Step 2: Copy your public Webhook URL**
-                ```text
-                https://unstuck-cosigner-roving.ngrok-free.dev/webhook/whatsapp
-                ```
-
-                **Step 3: Connect to Meta WhatsApp Cloud API**
-                1. Open **[developers.facebook.com](https://developers.facebook.com)** ➔ WhatsApp ➔ Configuration.
-                2. Set Callback URL to your ngrok URL and Verify Token to `jamia_secret_2026`.
-                3. Under **Webhook fields**, subscribe to **`messages`**.
-                4. **Done!** Send any academic question from your phone to `+1 (555) 145-4689` and Gemini will reply instantly!
-                """
+            is_cloud_backend = (
+                "127.0.0.1" not in PUBLIC_API_URL and "localhost" not in PUBLIC_API_URL
             )
-            st.info("💡 **Live Webhook Endpoint:** `http://127.0.0.1:8000/webhook/whatsapp`")
+            if is_cloud_backend:
+                st.markdown("### 🌐 Connected Cloud Webhook (Meta WhatsApp Cloud API)")
+                st.markdown(
+                    f"""
+                    Your backend is **deployed permanently in the cloud** (no `ngrok` tunnel needed!):
+
+                    **Step 1: Live Meta Webhook Callback URL**
+                    ```text
+                    {PUBLIC_API_URL}/webhook/whatsapp
+                    ```
+
+                    **Step 2: Meta Developer Portal Settings**
+                    1. Open **[developers.facebook.com](https://developers.facebook.com)** ➔ WhatsApp ➔ Configuration.
+                    2. Set Callback URL to the live URL above and Verify Token to `jamia_secret_2026`.
+                    3. Under **Webhook fields**, subscribe to **`messages`**.
+                    4. **Done!** Send any academic question from your phone to `+1 (555) 145-4689` and Gemini will reply 24/7!
+                    """
+                )
+                st.info(f"💡 **Live Cloud Webhook Endpoint:** `{PUBLIC_API_URL}/webhook/whatsapp`")
+            else:
+                st.markdown("### 🌐 Connect Your Real Phone (Meta WhatsApp Cloud API / ngrok)")
+                st.markdown(
+                    """
+                    Follow these 3 simple steps to chat with the AI from **your physical WhatsApp on your smartphone**:
+
+                    **Step 1: Start the public tunnel**
+                    Run in terminal:
+                    ```bash
+                    ngrok http 8000
+                    ```
+
+                    **Step 2: Copy your public Webhook URL**
+                    ```text
+                    https://unstuck-cosigner-roving.ngrok-free.dev/webhook/whatsapp
+                    ```
+
+                    **Step 3: Connect to Meta WhatsApp Cloud API**
+                    1. Open **[developers.facebook.com](https://developers.facebook.com)** ➔ WhatsApp ➔ Configuration.
+                    2. Set Callback URL to your ngrok URL and Verify Token to `jamia_secret_2026`.
+                    3. Under **Webhook fields**, subscribe to **`messages`**.
+                    4. **Done!** Send any academic question from your phone to `+1 (555) 145-4689` and Gemini will reply instantly!
+                    """
+                )
+                st.info(f"💡 **Live Webhook Endpoint:** `{PUBLIC_API_URL}/webhook/whatsapp`")
 
         with col_w2:
             st.markdown("### 📲 Live Interactive WhatsApp Phone Simulator")

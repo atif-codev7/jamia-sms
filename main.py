@@ -11,6 +11,7 @@ import jwt
 import requests
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 from sqlalchemy import (
@@ -21,6 +22,7 @@ from sqlalchemy import (
     String,
     UniqueConstraint,
     create_engine,
+    text,
 )
 from sqlalchemy.orm import Session, declarative_base, sessionmaker
 
@@ -29,7 +31,20 @@ from sqlalchemy.orm import Session, declarative_base, sessionmaker
 # =====================================================================
 load_dotenv()
 
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./academic_records.db")
+
+def normalize_database_url(raw_url: str) -> str:
+    """Ensure Railway/cloud postgres:// URLs use the psycopg v3 SQLAlchemy dialect."""
+    cleaned = raw_url.strip()
+    if cleaned.startswith("postgres://"):
+        return cleaned.replace("postgres://", "postgresql+psycopg://", 1)
+    if cleaned.startswith("postgresql://"):
+        return cleaned.replace("postgresql://", "postgresql+psycopg://", 1)
+    return cleaned
+
+
+DATABASE_URL = normalize_database_url(
+    os.getenv("DATABASE_URL", "sqlite:///./academic_records.db")
+)
 JWT_SECRET_KEY = os.getenv(
     "JWT_SECRET_KEY", "jamia_hamdard_btcse_701_secret_key_2026"
 )
@@ -57,9 +72,12 @@ GRADE_SCALE = [
 # =====================================================================
 # PART 2: DATABASE ENGINE & 4 RELATIONAL TABLES (SQLAlchemy ORM)
 # =====================================================================
-engine = create_engine(
-    DATABASE_URL, connect_args={"check_same_thread": False}
+_engine_kwargs = (
+    {"connect_args": {"check_same_thread": False}}
+    if DATABASE_URL.startswith("sqlite")
+    else {"pool_pre_ping": True, "pool_recycle": 300}
 )
+engine = create_engine(DATABASE_URL, **_engine_kwargs)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
@@ -601,6 +619,34 @@ app = FastAPI(
     description="B.Tech CSE 7th Semester Project-II (BTCSE 701) — Jamia Hamdard",
     version="1.0.0",
 )
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.get("/", tags=["Health"])
+def root_status():
+    return {
+        "status": "online",
+        "service": "Jamia Hamdard CSE Academic Management System API",
+        "docs": "/docs",
+        "health": "/health",
+        "whatsapp_webhook": "/webhook/whatsapp",
+    }
+
+
+@app.get("/health", tags=["Health"])
+def healthcheck(db: Session = Depends(get_db)):
+    db.execute(text("SELECT 1"))
+    return {
+        "status": "healthy",
+        "database": "sqlite" if DATABASE_URL.startswith("sqlite") else "postgresql",
+    }
 
 security_scheme = HTTPBearer()
 
