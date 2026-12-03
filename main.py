@@ -1489,7 +1489,7 @@ def generate_gemini_response(prompt: str, system_instruction: str = JAMIA_SYSTEM
         "system_instruction": {"parts": [{"text": system_instruction}]},
     }
     try:
-        res = requests.post(url, json=payload, timeout=6)
+        res = requests.post(url, json=payload, timeout=12)
         if res.status_code == 200:
             data = res.json()
             candidates = data.get("candidates", [])
@@ -2261,7 +2261,7 @@ def whatsapp_webhook_get(
         "service": "Jamia Hamdard Departmental WhatsApp AI Webhook",
         "ai_engine": f"Google {GEMINI_MODEL} + Database Tool Calling",
         "supported_gateways": ["Meta WhatsApp Cloud API", "Streamlit Mobile Simulator"],
-        "meta_verification_token": os.getenv("META_VERIFY_TOKEN", "jamia_secret_2026"),
-        "ngrok_webhook_url": "/webhook/whatsapp",
+        "verify_token_configured": bool(os.getenv("META_VERIFY_TOKEN", "jamia_secret_2026")),
+        "webhook_url": "/webhook/whatsapp",
     }
 
