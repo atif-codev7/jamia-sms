@@ -62,7 +62,7 @@ The 75% attendance threshold, 10-point grade scale (`O=10` down to `F=0`), demon
 
 ## 6. Verification Status
 
-- **Automated Test Suite (`test_main.py`):** **36 out of 36 pytest cases** (`TC-01` through `TC-36`) passing against an isolated temporary SQLite database.
+- **Automated Test Suite (`test_main.py`):** **37 out of 37 pytest cases** (`TC-01` through `TC-37`) passing against an isolated temporary SQLite database.
 - **Live Cloud Deployment (`Railway production`):**
   - Web Portal: `https://jamia-sms-web-production.up.railway.app`
   - Backend API: `https://jamia-sms-api-production.up.railway.app` (`GET /health` verified `200 OK` with `"database": "postgresql"`)

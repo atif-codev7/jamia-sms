@@ -6,7 +6,7 @@
 [![SQLAlchemy](https://img.shields.io/badge/SQLAlchemy-2.0%2B-D71F00.svg)](https://www.sqlalchemy.org/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-18-336791.svg)](https://www.postgresql.org/)
 [![Railway](https://img.shields.io/badge/Deployed%20on-Railway-0B0D0E.svg)](https://railway.com/)
-[![Pytest](https://img.shields.io/badge/Pytest-36%2F36%20Passed-brightgreen.svg)](https://pytest.org/)
+[![Pytest](https://img.shields.io/badge/Pytest-37%2F37%20Passed-brightgreen.svg)](https://pytest.org/)
 
 **B.Tech Computer Science & Engineering — 7th Semester (Capstone Project-II: BTCSE 701, 6 Credits)**  
 *Department of Computer Science & Engineering, School of Engineering Sciences & Technology (SEST)*  
@@ -45,7 +45,7 @@ The **Departmental Academic Record, Result & Attendance Management System** is a
 | Feature | Description | Architecture / Implementation |
 |:---|:---|:---|
 | **1. AI Academic Assistant** | Natural language queries for shortages, scorecards, analytics, and rules. | RBAC-gated rule-based router + SQLAlchemy queries + optional Gemini 2.5 Flash synthesis. |
-| **2. AI Notice Broadcast Hub** | Targeted dispatches for Exam Forms, Marksheet pickup, and Shortage warnings. | Multi-channel broadcast simulator (WhatsApp, SMS, Email) with delivery receipts. |
+| **2. AI Notice Broadcast Hub** | Consolidates 10+ scattered college WhatsApp groups (Exam, Marksheet, Shortage, Timetable, Lab Viva, Placement, Admit Card, Scholarship/Fee, Hackathons, Hostel/Library) into targeted alerts. | Shared `/broadcast/templates` catalog + Gemini custom drafts + multi-channel dispatch with delivery receipts. |
 | **3. Attendance Recovery Simulator** | Calculates consecutive lectures required to cross 75% threshold. | Mathematical solver: $x = \max(0, \lceil 3H - 4A \rceil)$ with interactive what-if slider. |
 | **4. Digital Exam Admit Card** | Generates verifiable Hall Ticket; **Debars in Red** if attendance < 75%. | Ordinance 15 demo compliance gate with SHA-256 digital verification hash. |
 | **5. 1-Click Grade Sheet Download** | Instant export of semester marks, SGPA, and attendance standing. | Formatted CSV / HTML export ready for physical filing. |
@@ -73,7 +73,7 @@ graph TD
 
 ---
 
-## 🧪 Automated Testing Suite (36/36 Passed)
+## 🧪 Automated Testing Suite (37/37 Passed)
 
 The project includes an automated Pytest test suite ([test_main.py](test_main.py)) verifying all functional, mathematical, security, RBAC, and webhook behaviors:
 
@@ -115,6 +115,7 @@ The project includes an automated Pytest test suite ([test_main.py](test_main.py
 | `TC-34` | Web AI Mutation RBAC | Student blocked (`403`) on write commands; Faculty succeeds | ✅ PASS |
 | `TC-35` | Live Broadcast Endpoint | Faculty-only filtering & Meta WhatsApp Cloud dispatch | ✅ PASS |
 | `TC-36` | Direct Chat Broadcast | Admin `919334049043` relays messages/notices via chat; non-admin blocked | ✅ PASS |
+| `TC-37` | College-Group Notice Templates | Faculty fetches 10 group templates (`GET /broadcast/templates`), student `403`, WhatsApp routes placement/timetable drafts | ✅ PASS |
 
 ---
 

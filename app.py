@@ -816,7 +816,10 @@ elif st.session_state.auth["role"] == "faculty":
     # --- TAB 5: AI NOTICE & DEADLINE BROADCAST HUB ---
     with tab5:
         st.subheader("📢 AI Notice & Deadline Broadcast Hub")
-        st.caption("Target filtered students from the live database and dispatch real WhatsApp Cloud API alerts.")
+        st.caption(
+            "Replaces 10+ scattered college WhatsApp groups (CR, Lab, Placement, Exam Cell & Clubs) "
+            "with one targeted departmental broadcast hub."
+        )
 
         col_t1, col_t2 = st.columns([1, 2])
         an_res_tab5 = requests.get(f"{API_URL}/analytics/department", headers=headers)
@@ -827,17 +830,53 @@ elif st.session_state.auth["role"] == "faculty":
         )
         shortage_ids = {s["id"] for s in shortage_students_live}
 
+        tpl_res_tab5 = requests.get(f"{API_URL}/broadcast/templates", headers=headers, timeout=10)
+        if tpl_res_tab5.status_code == 200:
+            templates_catalog = tpl_res_tab5.json().get("templates", [])
+        else:
+            short_names = ", ".join([s["name"] for s in shortage_students_live]) or "None"
+            templates_catalog = [
+                {
+                    "label": "📝 Exam Form & Late Fee Alert",
+                    "group": "Replaces: Examination Cell & Main Class Group",
+                    "tool_name": "draft_exam_form_notice",
+                    "body": (
+                        "📢 *JAMIA HAMDARD — SEST DEPT OF CSE*\n"
+                        "*Ref:* DEMO/CSE/2026/NOT-884\n\n"
+                        "All registered students of B.Tech CSE 7th Semester are informed regarding *End-Term Examination Form Submission*:\n"
+                        "1. *Deadline (without late fee):* 30 Nov 2026 (5:00 PM)\n"
+                        "2. *Late Window:* 01 Dec – 03 Dec 2026 (₹1,000 fine)\n"
+                        "3. *Mandatory Prerequisite:* Minimum 75.0% attendance (Ordinance 15)."
+                    ),
+                },
+                {
+                    "label": "🚨 75% Attendance Shortage Warning",
+                    "group": "Replaces: Coordinator & Debarment Alerts",
+                    "tool_name": "draft_attendance_warning_notice",
+                    "body": (
+                        "🚨 *OFFICIAL ATTENDANCE SHORTAGE WARNING (Ordinance 15)*\n"
+                        "*JAMIA HAMDARD — SEST DEPT OF CSE*\n\n"
+                        "Minimum *75.0% attendance* is mandatory for B.Tech End-Term Examinations.\n"
+                        f"Current Shortage Student(s): *{short_names}*.\n"
+                        "Please meet the Course Coordinator (Ms. Gautami Tripathi) immediately."
+                    ),
+                },
+            ]
+
         with col_t1:
             st.markdown("**1. Select Notice Template**")
-            notice_choice = st.radio(
-                "Circular Category",
-                [
-                    "📝 Exam Form & Late Fee Alert",
-                    "📄 Marksheet Collection Window",
-                    "🚨 75% Attendance Shortage Warning",
-                    "✍️ Custom AI Draft",
-                ],
+            template_labels = [t["label"] for t in templates_catalog] + ["✍️ Custom AI Draft"]
+            notice_choice = st.selectbox(
+                "Circular Category (Replaces 10 College Groups)",
+                template_labels,
             )
+            selected_tpl = next(
+                (t for t in templates_catalog if t["label"] == notice_choice), None
+            )
+            if selected_tpl:
+                st.caption(f"📲 {selected_tpl['group']}")
+            else:
+                st.caption("📲 Write any custom topic and polish with Gemini AI.")
             target_audience = st.selectbox(
                 "Target Audience",
                 [
@@ -873,33 +912,18 @@ elif st.session_state.auth["role"] == "faculty":
 
         with col_t2:
             st.markdown("**2. AI Live Preview & Notice Content**")
-            if notice_choice == "📝 Exam Form & Late Fee Alert":
-                default_notice = (
-                    "JAMIA HAMDARD — SEST DEPT OF CSE\n"
-                    "Ref: JH/SEST/CSE/2026/NOT-884\n\n"
-                    "URGENT: B.Tech CSE 7th Semester Exam Form Submission is closing on 30-Nov-2026 (5:00 PM).\n"
-                    "Submission after deadline carries a ₹1,000 late fine.\n"
-                    "Portal: https://jamiahamdard.edu/examinations/portal\n"
-                    "Prerequisite: Minimum 75% attendance in theory & labs."
-                )
-            elif notice_choice == "📄 Marksheet Collection Window":
-                default_notice = (
-                    "JAMIA HAMDARD — SEST DEPT OF CSE\n"
-                    "Ref: JH/SEST/CSE/2026/MRK-102\n\n"
-                    "Official 7th Semester physical grade sheets are ready for collection at Room 204, SEST 2nd Floor.\n"
-                    "Timings: Mon–Fri, 10:00 AM – 3:00 PM.\n"
-                    "Bring: Original Student ID Card & No-Dues Clearance Slip."
-                )
-            elif notice_choice == "🚨 75% Attendance Shortage Warning":
-                short_names = ", ".join([s["name"] for s in shortage_students_live]) or "None"
-                default_notice = (
-                    f"JAMIA HAMDARD — SEST DEPT OF CSE\n"
-                    f"FINAL ATTENDANCE DEBARMENT NOTICE (Ordinance 15)\n\n"
-                    f"The following student(s) have attendance below 75% and face exam debarment: {short_names}.\n"
-                    f"Report to the Course Coordinator (Ms. Gautami Tripathi) / HOD CSE immediately with undertakings."
-                )
+            if selected_tpl is not None:
+                default_notice = selected_tpl["body"]
+                area_key = f"broadcast_circular_{selected_tpl['tool_name']}"
+                sig_key = f"sig_{area_key}"
+                if st.session_state.get(sig_key) != default_notice:
+                    st.session_state[sig_key] = default_notice
+                    st.session_state[area_key] = default_notice
             else:
-                custom_topic = st.text_input("Custom Notice Topic", placeholder="e.g., Draft notice for BTCSE-701 Capstone Viva on Dec 18")
+                custom_topic = st.text_input(
+                    "Custom Notice Topic",
+                    placeholder="e.g., Draft notice for BTCSE-701 Capstone Viva on Dec 18",
+                )
                 if st.button("✨ Generate Draft with Gemini AI"):
                     if custom_topic.strip():
                         draft_res = requests.post(
@@ -908,10 +932,12 @@ elif st.session_state.auth["role"] == "faculty":
                             json={"message": f"Draft circular notice: {custom_topic}"},
                         )
                         if draft_res.status_code == 200:
-                            st.session_state["custom_notice_draft"] = draft_res.json()["reply"]
-                default_notice = st.session_state.get("custom_notice_draft", "Draft custom departmental notice here...")
+                            st.session_state["broadcast_circular_custom"] = draft_res.json()["reply"]
+                area_key = "broadcast_circular_custom"
+                if area_key not in st.session_state:
+                    st.session_state[area_key] = "Draft custom departmental notice here..."
 
-            edited_notice = st.text_area("Editable Circular Text", value=default_notice, height=180)
+            edited_notice = st.text_area("Editable Circular Text", height=220, key=area_key)
             wa_recipients_raw = ""
             if "WhatsApp" in channel:
                 wa_recipients_raw = st.text_input(

@@ -738,6 +738,75 @@ def test_36_whatsapp_admin_direct_send_and_broadcast_rbac(monkeypatch):
     assert dispatched[3][1].endswith("Note: Hi")
 
 
+# TC-37: College-group notice templates endpoint RBAC, catalog completeness & WhatsApp routing
+def test_37_college_group_notice_templates_and_drafting(monkeypatch):
+    import main as main_mod
+
+    dispatched = []
+
+    def fake_send_sync(recipient_phone: str, body: str, phone_number_id_override=None):
+        dispatched.append((recipient_phone, body))
+        return {"recipient": recipient_phone, "ok": True, "status_code": 200, "detail": '{"messages":[{"id":"mock"}]}'}
+
+    monkeypatch.setattr(main_mod, "send_meta_whatsapp_text_sync", fake_send_sync)
+
+    # 1. Student blocked from fetching broadcast templates
+    student_headers = get_auth_headers("aarav", "student123")
+    res_st = client.get("/broadcast/templates", headers=student_headers)
+    assert res_st.status_code == 403
+
+    # 2. Faculty receives all 10 college-group templates with live shortage injection
+    fac_headers = get_auth_headers("faculty", "faculty123")
+    res_fac = client.get("/broadcast/templates", headers=fac_headers)
+    assert res_fac.status_code == 200
+    templates = res_fac.json()["templates"]
+    assert len(templates) == 10
+    tool_names = {t["tool_name"] for t in templates}
+    assert {
+        "draft_exam_form_notice",
+        "draft_marksheet_collection_notice",
+        "draft_attendance_warning_notice",
+        "draft_timetable_update_notice",
+        "draft_lab_viva_notice",
+        "draft_placement_drive_notice",
+        "draft_admit_card_notice",
+        "draft_scholarship_fee_notice",
+        "draft_hackathon_club_notice",
+        "draft_campus_ops_notice",
+    }.issubset(tool_names)
+    shortage_tpl = next(t for t in templates if t["tool_name"] == "draft_attendance_warning_notice")
+    assert "Diya Patel" in shortage_tpl["body"]
+
+    # 3. Faculty AI draft picks up timetable / room swap template
+    res_tt = client.post(
+        "/ai/chat",
+        headers=fac_headers,
+        json={"message": "Draft timetable room swap circular"},
+    )
+    assert res_tt.status_code == 200
+    assert res_tt.json()["tool_called"] == "draft_timetable_update_notice"
+
+    # 4. Admin WhatsApp dispatches placement drive notice to 8076149043
+    res_pl = client.post(
+        "/webhook/whatsapp?format=json",
+        json={"Body": "Send placement drive notice to 8076149043", "From": "919334049043"},
+    )
+    assert res_pl.status_code == 200
+    assert len(dispatched) == 1
+    assert dispatched[0][0] == "918076149043"
+    assert "CAMPUS PLACEMENT" in dispatched[0][1]
+
+    # 5. Admin custom 'about ...' prompt still drafts custom topic instead of pre-drafted template
+    res_about = client.post(
+        "/webhook/whatsapp?format=json",
+        json={"Body": "Send notice to 8076149043 about internal viva postponed to Friday", "From": "919334049043"},
+    )
+    assert res_about.status_code == 200
+    assert len(dispatched) == 2
+    assert "draft_lab_viva_notice" not in res_about.json()["reply"]
+    assert "LAB SUBMISSION ALERT" not in dispatched[1][1]
+
+
 
 
 

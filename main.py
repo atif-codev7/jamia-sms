@@ -2096,40 +2096,254 @@ def _ai_course_mutation(db: Session, kind: str, message: str) -> AIChatResponse:
     )
 
 
-def _build_notice_template_text(db: Session, message_lower: str) -> tuple[str, str]:
-    """Build deterministic departmental notice templates from live database context."""
-    if any(k in message_lower for k in ["exam form", "form", "late fee", "examination"]):
-        text = (
-            f"📢 *JAMIA HAMDARD — SEST DEPT OF CSE*\n"
-            f"*Ref:* DEMO/CSE/2026/NOT-884\n\n"
-            f"All registered students of B.Tech CSE 7th Semester are informed regarding *End-Term Examination Form Submission*:\n"
-            f"1. *Deadline (without late fee):* 30 Nov 2026 (5:00 PM)\n"
-            f"2. *Late Window:* 01 Dec – 03 Dec 2026 (₹1,000 fine)\n"
-            f"3. *Mandatory Prerequisite:* Minimum 75.0% attendance (Ordinance 15)."
-        )
-        return text, "draft_exam_form_notice"
-    if any(k in message_lower for k in ["marksheet", "grade card", "result", "pickup", "room 204"]):
-        text = (
-            f"📄 *NOTICE: MARKSHEET COLLECTION WINDOW*\n"
-            f"*JAMIA HAMDARD — SEST DEPT OF CSE*\n\n"
-            f"Verified semester grade sheets are available for collection:\n"
-            f"📍 *Location:* Room 204, SEST 2nd Floor\n"
-            f"⏰ *Timings:* Mon–Fri, 10:00 AM – 03:00 PM\n"
-            f"🪪 *Bring:* Original Student ID Card & No-Dues Clearance Slip."
-        )
-        return text, "draft_marksheet_collection_notice"
+_STATIC_NOTICE_TEMPLATES: List[dict] = [
+    {
+        "label": "📝 Exam Form & Late Fee Alert",
+        "group": "Replaces: Examination Cell & Main Class Group",
+        "tool_name": "draft_exam_form_notice",
+        "keywords": ("exam form", "late fee", "examination"),
+        "body": (
+            "📢 *JAMIA HAMDARD — SEST DEPT OF CSE*\n"
+            "*Ref:* DEMO/CSE/2026/NOT-884\n\n"
+            "All registered students of B.Tech CSE 7th Semester are informed regarding *End-Term Examination Form Submission*:\n"
+            "1. *Deadline (without late fee):* 30 Nov 2026 (5:00 PM)\n"
+            "2. *Late Window:* 01 Dec – 03 Dec 2026 (₹1,000 fine)\n"
+            "3. *Mandatory Prerequisite:* Minimum 75.0% attendance (Ordinance 15)."
+        ),
+    },
+    {
+        "label": "📄 Marksheet Collection Window",
+        "group": "Replaces: Academic Office & Result Group",
+        "tool_name": "draft_marksheet_collection_notice",
+        "keywords": ("marksheet", "grade card", "pickup", "room 204"),
+        "body": (
+            "📄 *NOTICE: MARKSHEET COLLECTION WINDOW*\n"
+            "*JAMIA HAMDARD — SEST DEPT OF CSE*\n\n"
+            "Verified semester grade sheets are available for collection:\n"
+            "📍 *Location:* Room 204, SEST 2nd Floor\n"
+            "⏰ *Timings:* Mon–Fri, 10:00 AM – 03:00 PM\n"
+            "🪪 *Bring:* Original Student ID Card & No-Dues Clearance Slip."
+        ),
+    },
+    {
+        "label": "🗓️ Class Cancelled / Timetable & Room Swap",
+        "group": "Replaces: Class CR & Lecture Updates Group",
+        "tool_name": "draft_timetable_update_notice",
+        "keywords": (
+            "timetable",
+            "class cancelled",
+            "cancel class",
+            "rescheduled",
+            "room change",
+            "room swap",
+            "lecture schedule",
+            "extra class",
+            "schedule change",
+        ),
+        "body": (
+            "🗓️ *CLASS TIMETABLE & ROOM UPDATE*\n"
+            "*JAMIA HAMDARD — SEST DEPT OF CSE (Ref: JH/SEST/CSE/2026/TT-214)*\n\n"
+            "Students of B.Tech CSE 7th Semester please note the updated class schedule:\n"
+            "• *Course:* BTCSE-701 / Theory & Lab Session\n"
+            "• *Revised Venue / Time:* Smart Lab 2 (3rd Floor SEST), 11:00 AM – 01:00 PM\n"
+            "• *Attendance Note:* Biometric / ERP attendance will be marked in the revised slot only."
+        ),
+    },
+    {
+        "label": "🧪 Lab Viva, Practical & Assignment Deadline",
+        "group": "Replaces: Lab Batch & Subject Submission Groups",
+        "tool_name": "draft_lab_viva_notice",
+        "keywords": (
+            "lab viva",
+            "practical",
+            "viva",
+            "assignment",
+            "lab file",
+            "project submission",
+            "submission deadline",
+        ),
+        "body": (
+            "🧪 *PRACTICAL VIVA & LAB SUBMISSION ALERT*\n"
+            "*JAMIA HAMDARD — SEST DEPT OF CSE (Ref: JH/SEST/CSE/2026/LAB-309)*\n\n"
+            "All 7th Semester students must complete internal practical & viva requirements:\n"
+            "1. *Hardcopy Lab Record:* Checked & signed by respective lab faculty.\n"
+            "2. *Capstone / Project Upload:* Final report PDF + repository link before 5:00 PM.\n"
+            "3. *External Viva Dress Code:* Formal attire with University ID Card."
+        ),
+    },
+    {
+        "label": "💼 Training & Placement Drive / Internship Alert",
+        "group": "Replaces: Training & Placement Cell Group",
+        "tool_name": "draft_placement_drive_notice",
+        "keywords": (
+            "placement",
+            "internship",
+            "t&p",
+            "recruitment",
+            "campus drive",
+            "pre-placement",
+            "shortlist",
+        ),
+        "body": (
+            "💼 *CAMPUS PLACEMENT & INTERNSHIP DRIVE*\n"
+            "*JAMIA HAMDARD — TRAINING & PLACEMENT CELL (Ref: JH/TPC/2026/418)*\n\n"
+            "Registrations are open for upcoming CSE campus hiring:\n"
+            "• *Role:* Software Engineer / Winter Intern (2027 Passing Batch)\n"
+            "• *Eligibility:* SGPA >= 7.0 & zero active backlogs\n"
+            "• *Pre-Placement Talk:* SEST Auditorium at 10:30 AM (Carry 2 printed resumes)."
+        ),
+    },
+    {
+        "label": "🪪 Admit Card & Exam Seating Schedule",
+        "group": "Replaces: Examination Hall & Datesheet Group",
+        "tool_name": "draft_admit_card_notice",
+        "keywords": (
+            "admit card",
+            "hall ticket",
+            "datesheet",
+            "date sheet",
+            "seating plan",
+            "seating arrangement",
+            "exam hall",
+        ),
+        "body": (
+            "🪪 *ADMIT CARD RELEASE & EXAM SEATING PLAN*\n"
+            "*JAMIA HAMDARD — EXAMINATION WING (Ref: JH/EXM/2026/502)*\n\n"
+            "End-Term Hall Tickets are now enabled for eligible students:\n"
+            "1. *Eligibility Lock:* Only students with >= 75.0% attendance & cleared No-Dues can download.\n"
+            "2. *Reporting Time:* Enter exam hall 30 minutes prior; seating plan is posted outside Block A.\n"
+            "3. *Mandatory:* Printed Admit Card + Original University ID."
+        ),
+    },
+    {
+        "label": "🎓 Scholarship, Fee Deadline & No-Dues Clearance",
+        "group": "Replaces: Fee, Scholarship & Admin Notices Group",
+        "tool_name": "draft_scholarship_fee_notice",
+        "keywords": (
+            "scholarship",
+            "nsp",
+            "tuition fee",
+            "fee deadline",
+            "semester fee",
+            "no-dues",
+            "no dues",
+            "anti-ragging",
+        ),
+        "body": (
+            "🎓 *SCHOLARSHIP, FEE & NO-DUES COMPLIANCE*\n"
+            "*JAMIA HAMDARD — SEST ADMIN OFFICE (Ref: JH/ADM/2026/611)*\n\n"
+            "Students are advised to finish pending administrative formalities:\n"
+            "• *Semester Tuition Fee:* Clear dues on ERP before portal lock.\n"
+            "• *NSP / Merit Scholarship:* Complete biometric verification with Aadhaar & bonafide slip.\n"
+            "• *No-Dues Clearance:* Required for admit card and final marksheet release."
+        ),
+    },
+    {
+        "label": "🏆 Hackathon, Workshop & CSE Club Event",
+        "group": "Replaces: Tech Clubs, IEEE, GDSC & Fests Group",
+        "tool_name": "draft_hackathon_club_notice",
+        "keywords": (
+            "hackathon",
+            "workshop",
+            "seminar",
+            "tech fest",
+            "club",
+            "ieee",
+            "gdsc",
+            "coding contest",
+            "od leave",
+            "duty leave",
+        ),
+        "body": (
+            "🏆 *TECHNICAL WORKSHOP & HACKATHON INVITE*\n"
+            "*JAMIA HAMDARD — CSE SOCIETY & IEEE CHAPTER (Ref: JH/CLB/2026/705)*\n\n"
+            "Join the hands-on Cloud & AI Systems Bootcamp:\n"
+            "• *Venue:* SEST Seminar Hall, 2:00 PM – 4:30 PM\n"
+            "• *Team Size:* 2–4 members (Bring laptops & college ID)\n"
+            "• *Attendance Credit:* Approved On-Duty (OD) leave will be issued to registered participants."
+        ),
+    },
+    {
+        "label": "🚌 Hostel, Library Dues & Campus Transport Alert",
+        "group": "Replaces: Hostel, Library & Bus Route Groups",
+        "tool_name": "draft_campus_ops_notice",
+        "keywords": (
+            "hostel",
+            "library",
+            "bus",
+            "shuttle",
+            "transport",
+            "mess",
+            "campus holiday",
+            "campus timing",
+            "gate",
+        ),
+        "body": (
+            "🚌 *CAMPUS OPERATIONS, LIBRARY & HOSTEL ALERT*\n"
+            "*JAMIA HAMDARD — STUDENT WELFARE & OPERATIONS (Ref: JH/OPS/2026/820)*\n\n"
+            "Important campus updates consolidated for students:\n"
+            "1. *Central Library:* Return overdue semester textbooks this week for fine waiver.\n"
+            "2. *Shuttle & Gate Timing:* Evening campus shuttle departs Gate 2 at 5:30 PM.\n"
+            "3. *Hostel Notice:* Biometric attendance closes at 10:00 PM sharp."
+        ),
+    },
+]
+
+_PREDRAFTED_NOTICE_KEYWORDS: tuple[str, ...] = tuple(
+    kw for tpl in _STATIC_NOTICE_TEMPLATES for kw in tpl["keywords"]
+) + ("shortage", "debarred", "attendance", "75")
+
+
+def _match_static_notice_template(message_lower: str) -> Optional[dict]:
+    for tpl in _STATIC_NOTICE_TEMPLATES:
+        if any(k in message_lower for k in tpl["keywords"]):
+            return tpl
+    return None
+
+
+def _build_shortage_warning_text(db: Session) -> str:
     analytics = compute_department_analytics(db)
     short_names = ", ".join(
         f"{s['name']} ({s['overall_attendance']}%)" for s in analytics.shortage_students
     ) or "None"
-    text = (
+    return (
         f"🚨 *OFFICIAL ATTENDANCE SHORTAGE WARNING (Ordinance 15)*\n"
         f"*JAMIA HAMDARD — SEST DEPT OF CSE*\n\n"
         f"Minimum *75.0% attendance* is mandatory for B.Tech End-Term Examinations.\n"
         f"Current Shortage Student(s): *{short_names}*.\n"
         f"Please meet the Course Coordinator (Ms. Gautami Tripathi) immediately."
     )
-    return text, "draft_attendance_warning_notice"
+
+
+def _get_all_notice_templates(db: Session) -> List[dict]:
+    """Return all static and live-DB notice templates used in Tab 5 Broadcast Hub."""
+    items = [
+        {
+            "label": tpl["label"],
+            "group": tpl["group"],
+            "tool_name": tpl["tool_name"],
+            "body": tpl["body"],
+        }
+        for tpl in _STATIC_NOTICE_TEMPLATES
+    ]
+    items.insert(
+        2,
+        {
+            "label": "🚨 75% Attendance Shortage Warning",
+            "group": "Replaces: Coordinator & Debarment Alerts",
+            "tool_name": "draft_attendance_warning_notice",
+            "body": _build_shortage_warning_text(db),
+        },
+    )
+    return items
+
+
+def _build_notice_template_text(db: Session, message_lower: str) -> tuple[str, str]:
+    """Build deterministic departmental notice templates from live database context."""
+    matched = _match_static_notice_template(message_lower)
+    if matched:
+        return matched["body"], matched["tool_name"]
+    return _build_shortage_warning_text(db), "draft_attendance_warning_notice"
 
 
 def _extract_target_phones_and_custom_body(message: str) -> tuple[List[str], Optional[str]]:
@@ -2195,21 +2409,8 @@ def _ai_send_whatsapp_broadcast(db: Session, message: str) -> AIChatResponse:
             model_used="local-rules-engine",
         )
 
-    is_predrafted = any(
-        k in q
-        for k in [
-            "exam form",
-            "late fee",
-            "marksheet",
-            "grade card",
-            "pickup",
-            "room 204",
-            "shortage",
-            "debarred",
-            "attendance",
-            "75",
-        ]
-    )
+    has_custom_about = bool(re.search(r"\b(?:about|regarding)\s+\S+", q))
+    is_predrafted = (not has_custom_about) and any(k in q for k in _PREDRAFTED_NOTICE_KEYWORDS)
 
     if custom_text:
         body_to_send = f"📢 *Message from Jamia Hamdard CSE Faculty Admin:*\n\n{custom_text}"
@@ -2466,15 +2667,25 @@ def run_ai_tool_calling_agent(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Drafting departmental circulars is restricted to faculty accounts",
             )
-        local_reply, tool_name = _build_notice_template_text(db, q)
+        matched_static = _match_static_notice_template(q)
+        is_shortage_draft = any(k in q for k in ("shortage", "debarred", "attendance", "75"))
+        is_explicit_custom = q.startswith("draft circular notice:")
 
-        gemini_prompt = (
-            f"Draft an illustrative sample departmental circular template for:\n"
-            f"Topic: {tool_name}\n"
-            f"User request: {message}\n"
-            f"Label it clearly as an illustrative demonstration template mentioning Jamia Hamdard and the configured 75% (demo Ordinance 15) threshold."
-        )
-        final_reply, model_name = _finalize_ai_reply(gemini_prompt, local_reply, ["75"])
+        if not is_explicit_custom and (matched_static or is_shortage_draft):
+            final_reply, tool_name = _build_notice_template_text(db, q)
+            model_name = "local-rules-engine"
+        else:
+            local_reply, tool_name = _build_notice_template_text(db, q)
+            if is_explicit_custom:
+                tool_name = "draft_custom_notice"
+            gemini_prompt = (
+                f"Draft a concise, structured departmental WhatsApp notice for Jamia Hamdard (SEST Dept of CSE).\n"
+                f"User request: {message}\n"
+                f"Include 'Jamia Hamdard' in the header and keep it clean and actionable."
+            )
+            final_reply, model_name = _finalize_ai_reply(
+                gemini_prompt, local_reply, required_any=["Jamia Hamdard", "JAMIA HAMDARD"]
+            )
 
         return AIChatResponse(
             reply=final_reply,
@@ -2991,6 +3202,15 @@ async def send_meta_whatsapp_text(
     except Exception as e:
         print(f"[Meta Cloud API Error] Failed to send message: {e}")
         return {"recipient": recipient, "ok": False, "status_code": 0, "detail": str(e)}
+
+
+@app.get("/broadcast/templates", tags=["WhatsApp Integration"])
+def list_broadcast_templates(
+    db: Session = Depends(get_db),
+    _: UserDB = Depends(require_faculty),
+):
+    """Return structured college-group notice templates for Tab 5 Broadcast Hub."""
+    return {"templates": _get_all_notice_templates(db)}
 
 
 @app.post("/broadcast/whatsapp", tags=["WhatsApp Integration"])
