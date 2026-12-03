@@ -508,5 +508,162 @@ def test_30_ai_chat_student_self_scorecard():
     assert "Diya Patel" not in data["reply"]
 
 
+# TC-31: Non-admin WhatsApp numbers (8076/8976) are strictly read-only
+def test_31_whatsapp_non_admin_read_only_enforced():
+    fac_headers = get_auth_headers("faculty", "faculty123")
+    initial_count = len(client.get("/students", headers=fac_headers).json())
+
+    for readonly_phone in ["whatsapp:+918076149043", "whatsapp:+918976149043"]:
+        # Read query works cleanly
+        res_read = client.post(
+            "/webhook/whatsapp?format=json",
+            json={"Body": "What is Aarav's SGPA?", "From": readonly_phone},
+        )
+        assert res_read.status_code == 200
+        assert res_read.json()["access_role"] == "whatsapp_readonly"
+        assert "Aarav Sharma" in res_read.json()["reply"]
+
+        # Write attempts (add, delete, mark attendance) are blocked
+        for cmd in [
+            "Add student Kabir Khan enrollment ENR-2023-105",
+            "Delete student Aarav Sharma",
+            "Mark Diya Patel present in BTCSE-704",
+            "Update Diya Patel internal 35 in BTCSE-704",
+        ]:
+            res_write = client.post(
+                "/webhook/whatsapp?format=json",
+                json={"Body": cmd, "From": readonly_phone},
+            )
+            assert res_write.status_code == 200
+            assert res_write.json()["tool_called"] == "rbac_write_blocked"
+            assert "Access Denied" in res_write.json()["reply"]
+
+    # Database must remain untouched
+    assert len(client.get("/students", headers=fac_headers).json()) == initial_count
+
+
+# TC-32: Authorized Admin WhatsApp number (919334049043) can add, enroll, and delete student
+def test_32_whatsapp_admin_add_enroll_delete_student():
+    fac_headers = get_auth_headers("faculty", "faculty123")
+
+    res_add = client.post(
+        "/webhook/whatsapp?format=json",
+        json={
+            "Body": "Add student Kabir Khan enrollment ENR-2023-105 email kabir@example.edu",
+            "From": "919334049043",
+        },
+    )
+    assert res_add.status_code == 200
+    d_add = res_add.json()
+    assert d_add["access_role"] == "faculty"
+    assert d_add["tool_called"] == "ai_add_student"
+    assert "Kabir Khan" in d_add["reply"]
+
+    students = client.get("/students", headers=fac_headers).json()
+    assert any(s["enrollment_no"] == "ENR-2023-105" for s in students)
+
+    res_enroll = client.post(
+        "/webhook/whatsapp?format=json",
+        json={"Body": "Enroll Kabir Khan in BTCSE-702", "From": "919334049043"},
+    )
+    assert res_enroll.status_code == 200
+    assert res_enroll.json()["tool_called"] == "ai_enroll_student"
+
+    res_del = client.post(
+        "/webhook/whatsapp?format=json",
+        json={"Body": "Delete student ENR-2023-105", "From": "919334049043"},
+    )
+    assert res_del.status_code == 200
+    assert res_del.json()["tool_called"] == "ai_delete_student"
+
+    students_after = client.get("/students", headers=fac_headers).json()
+    assert not any(s["enrollment_no"] == "ENR-2023-105" for s in students_after)
+
+
+# TC-33: Authorized Admin WhatsApp number can mark attendance and update marks with validation
+def test_33_whatsapp_admin_mark_attendance_and_marks():
+    res_att = client.post(
+        "/webhook/whatsapp?format=json",
+        json={"Body": "Mark Diya Patel present 4 times in BTCSE-704", "From": "919334049043"},
+    )
+    assert res_att.status_code == 200
+    d_att = res_att.json()
+    assert d_att["tool_called"] == "ai_mark_attendance"
+    assert "28/44" in d_att["reply"]
+
+    res_marks = client.post(
+        "/webhook/whatsapp?format=json",
+        json={"Body": "Update Diya Patel marks in BTCSE-704 internal 35 external 50", "From": "919334049043"},
+    )
+    assert res_marks.status_code == 200
+    assert res_marks.json()["tool_called"] == "ai_update_marks"
+    assert "85.0" in res_marks.json()["reply"]
+
+    # Boundary validation still blocks internal > 40 cleanly without 500 error
+    res_bad = client.post(
+        "/webhook/whatsapp?format=json",
+        json={"Body": "Update Diya Patel marks in BTCSE-704 internal 55", "From": "919334049043"},
+    )
+    assert res_bad.status_code == 200
+    assert "Cannot complete action" in res_bad.json()["reply"]
+
+
+# TC-34: Web AI assistant (/ai/chat) blocks student writes (403) and allows faculty writes
+def test_34_web_ai_chat_mutation_rbac():
+    student_headers = get_auth_headers("aarav", "student123")
+    res_s = client.post(
+        "/ai/chat",
+        headers=student_headers,
+        json={"message": "Add student Sara Ali enrollment ENR-2023-106"},
+    )
+    assert res_s.status_code == 403
+
+    faculty_headers = get_auth_headers("faculty", "faculty123")
+    res_f = client.post(
+        "/ai/chat",
+        headers=faculty_headers,
+        json={"message": "Add student Sara Ali enrollment ENR-2023-106"},
+    )
+    assert res_f.status_code == 200
+    assert res_f.json()["tool_called"] == "ai_add_student"
+    assert "Sara Ali" in res_f.json()["reply"]
+
+
+# TC-35: Broadcast endpoint enforces faculty role and filters real shortage audience
+def test_35_broadcast_endpoint_rbac_and_filtering(monkeypatch):
+    import main as main_mod
+
+    async def fake_send(recipient_phone: str, body: str, phone_number_id_override=None):
+        return {"recipient": recipient_phone, "ok": True, "status_code": 200, "detail": '{"messages":[{"id":"mock"}]}'}
+
+    monkeypatch.setattr(main_mod, "send_meta_whatsapp_text", fake_send)
+
+    student_headers = get_auth_headers("aarav", "student123")
+    res_s = client.post(
+        "/broadcast/whatsapp",
+        headers=student_headers,
+        json={"audience": "All", "recipient_phones": [], "message": "Test alert notice"},
+    )
+    assert res_s.status_code == 403
+
+    faculty_headers = get_auth_headers("faculty", "faculty123")
+    res_f = client.post(
+        "/broadcast/whatsapp",
+        headers=faculty_headers,
+        json={
+            "audience": "Attendance Shortage Students Only (<75%)",
+            "recipient_phones": ["919334049043"],
+            "message": "Attendance warning test alert",
+        },
+    )
+    assert res_f.status_code == 200
+    data = res_f.json()
+    matched = data["matched_students"]
+    assert len(matched) == 1
+    assert matched[0]["name"] == "Diya Patel"
+    assert data["sent_count"] == 1
+
+
+
 
 

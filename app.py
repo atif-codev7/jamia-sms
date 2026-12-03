@@ -816,9 +816,17 @@ elif st.session_state.auth["role"] == "faculty":
     # --- TAB 5: AI NOTICE & DEADLINE BROADCAST HUB ---
     with tab5:
         st.subheader("📢 AI Notice & Deadline Broadcast Hub")
-        st.caption("Replaces dry website PDFs with targeted, proactive university alerts.")
+        st.caption("Target filtered students from the live database and dispatch real WhatsApp Cloud API alerts.")
 
         col_t1, col_t2 = st.columns([1, 2])
+        an_res_tab5 = requests.get(f"{API_URL}/analytics/department", headers=headers)
+        shortage_students_live = (
+            an_res_tab5.json().get("shortage_students", [])
+            if an_res_tab5.status_code == 200
+            else []
+        )
+        shortage_ids = {s["id"] for s in shortage_students_live}
+
         with col_t1:
             st.markdown("**1. Select Notice Template**")
             notice_choice = st.radio(
@@ -838,7 +846,30 @@ elif st.session_state.auth["role"] == "faculty":
                     "Dean's Honors List (SGPA >= 8.5)",
                 ],
             )
-            channel = st.radio("Dispatch Channel", ["📱 WhatsApp AI Bot", "💬 SMS Gateway", "📧 Institutional Email"])
+            channel = st.radio("Dispatch Channel", ["📱 WhatsApp AI Bot", "💬 SMS Gateway (Preview)", "📧 Institutional Email (Preview)"])
+
+            # Resolve real filtered students from backend
+            matched_audience_rows = []
+            for st_row in students_list:
+                if target_audience == "Attendance Shortage Students Only (<75%)" and st_row["id"] not in shortage_ids:
+                    continue
+                sc_resp = requests.get(f"{API_URL}/students/{st_row['id']}", headers=headers)
+                sc_json = sc_resp.json() if sc_resp.status_code == 200 else {}
+                sgpa_val = sc_json.get("sgpa", 0.0)
+                if target_audience == "Dean's Honors List (SGPA >= 8.5)" and sgpa_val < 8.5:
+                    continue
+                matched_audience_rows.append(
+                    {
+                        "Name": st_row["name"],
+                        "Enrollment": st_row["enrollment_no"],
+                        "SGPA": sgpa_val,
+                        "Eligibility": sc_json.get("overall_attendance_eligibility", "N/A"),
+                    }
+                )
+
+            st.caption(f"🎯 Matched DB Recipients: **{len(matched_audience_rows)} student(s)**")
+            if matched_audience_rows:
+                st.dataframe(pd.DataFrame(matched_audience_rows), use_container_width=True, hide_index=True)
 
         with col_t2:
             st.markdown("**2. AI Live Preview & Notice Content**")
@@ -860,10 +891,7 @@ elif st.session_state.auth["role"] == "faculty":
                     "Bring: Original Student ID Card & No-Dues Clearance Slip."
                 )
             elif notice_choice == "🚨 75% Attendance Shortage Warning":
-                an_res = requests.get(f"{API_URL}/analytics/department", headers=headers)
-                short_names = "Diya Patel"
-                if an_res.status_code == 200:
-                    short_names = ", ".join([s["name"] for s in an_res.json()["shortage_students"]]) or "None"
+                short_names = ", ".join([s["name"] for s in shortage_students_live]) or "None"
                 default_notice = (
                     f"JAMIA HAMDARD — SEST DEPT OF CSE\n"
                     f"FINAL ATTENDANCE DEBARMENT NOTICE (Ordinance 15)\n\n"
@@ -871,26 +899,69 @@ elif st.session_state.auth["role"] == "faculty":
                     f"Report to the Course Coordinator (Ms. Gautami Tripathi) / HOD CSE immediately with undertakings."
                 )
             else:
-                default_notice = "Draft custom departmental notice here..."
+                custom_topic = st.text_input("Custom Notice Topic", placeholder="e.g., Draft notice for BTCSE-701 Capstone Viva on Dec 18")
+                if st.button("✨ Generate Draft with Gemini AI"):
+                    if custom_topic.strip():
+                        draft_res = requests.post(
+                            f"{API_URL}/ai/chat",
+                            headers=headers,
+                            json={"message": f"Draft circular notice: {custom_topic}"},
+                        )
+                        if draft_res.status_code == 200:
+                            st.session_state["custom_notice_draft"] = draft_res.json()["reply"]
+                default_notice = st.session_state.get("custom_notice_draft", "Draft custom departmental notice here...")
 
             edited_notice = st.text_area("Editable Circular Text", value=default_notice, height=180)
+            wa_recipients_raw = ""
+            if "WhatsApp" in channel:
+                wa_recipients_raw = st.text_input(
+                    "Verified Meta Sandbox Recipient Number(s) (comma-separated)",
+                    value=os.getenv("WHATSAPP_DEMO_RECIPIENTS", "919334049043"),
+                    help="Must be verified in Meta Sandbox and within 24h of last inbound text to receive free-form notices.",
+                )
 
             if st.button("📤 Dispatch Academic Broadcast", use_container_width=True):
-                st.success("✅ Broadcast dispatched successfully to target recipients!")
-                st.balloons()
-                receipts = [
-                    {"Recipient": "Aarav Sharma", "Target": "+91 98765 43210", "Channel": channel, "Status": "DELIVERED (0.4s)", "Receipt": "ACK-701-A"},
-                    {"Recipient": "Diya Patel", "Target": "+91 98111 22334", "Channel": channel, "Status": "DELIVERED (0.6s)", "Receipt": "ACK-701-B"},
-                    {"Recipient": "Rohan Verma", "Target": "+91 98222 33445", "Channel": channel, "Status": "DELIVERED (0.5s)", "Receipt": "ACK-701-C"},
-                ]
-                st.dataframe(pd.DataFrame(receipts), use_container_width=True)
+                if "WhatsApp" in channel:
+                    phones = [p.strip() for p in wa_recipients_raw.split(",") if p.strip()]
+                    try:
+                        b_res = requests.post(
+                            f"{API_URL}/broadcast/whatsapp",
+                            headers=headers,
+                            json={
+                                "audience": target_audience,
+                                "recipient_phones": phones,
+                                "message": edited_notice,
+                            },
+                            timeout=20,
+                        )
+                        if b_res.status_code == 200:
+                            b_data = b_res.json()
+                            if b_data["sent_count"] > 0:
+                                st.success(
+                                    f"✅ Dispatched via Meta WhatsApp Cloud API to {b_data['sent_count']} number(s) "
+                                    f"(Audience matched {len(b_data['matched_students'])} DB student(s))."
+                                )
+                            else:
+                                st.warning(
+                                    "⚠️ Meta rejected delivery (usually outside the 24-hour user-initiated chat window — send 'hi' on WhatsApp first)."
+                                )
+                            st.dataframe(pd.DataFrame(b_data["delivery_results"]), use_container_width=True, hide_index=True)
+                        else:
+                            st.error(b_res.json().get("detail", "Broadcast failed."))
+                    except requests.exceptions.RequestException as exc:
+                        st.error(f"Broadcast connection error: {exc}")
+                else:
+                    st.info(
+                        f"ℹ️ **{channel}** is a simulated institutional preview (real SMS/SMTP gateway keys are not configured). "
+                        f"Preview generated for **{len(matched_audience_rows)}** matched DB student(s)."
+                    )
 
     # --- TAB 6: QUERY ASSISTANT ---
     with tab6:
-        st.subheader("💬 Academic Query Assistant")
-        st.caption("Rule-based database query assistant with optional Gemini API natural-language rewording.")
+        st.subheader("💬 AI Academic Assistant (Read + Faculty DB Actions)")
+        st.caption("Query academic records or execute live faculty updates (e.g., add/delete student, mark attendance, update marks).")
 
-        st.write("💡 **Quick Queries (Click to Run):**")
+        st.write("💡 **Quick Queries & Admin Commands (Click to Run):**")
         p1, p2, p3, p4 = st.columns(4)
         query_to_send = None
         if p1.button("🚨 Debarred Students List"):
@@ -902,22 +973,27 @@ elif st.session_state.auth["role"] == "faculty":
         if p4.button("📊 Department Performance"):
             query_to_send = "Show department average SGPA and attendance"
 
+        st.caption(
+            "Admin task examples: `Add student Kabir Khan enrollment ENR-2023-105` · "
+            "`Mark Diya Patel present in BTCSE-704` · `Update Diya Patel internal 35 in BTCSE-704` · `Delete student ENR-2023-105`"
+        )
+
         if "chat_messages" not in st.session_state:
             st.session_state.chat_messages = [
                 {
                     "role": "assistant",
                     "content": "👋 Assalamu Alaikum! I am the **Jamia Hamdard CSE Academic Assistant**.\n\n"
-                    "Ask me about student eligibility, attendance recovery calculations, exam form notices, or department performance analytics.",
+                    "As Faculty Admin, you can ask analytics/shortage questions or ask me to add/delete students, mark attendance, and update marks.",
                 }
             ]
 
-        user_prompt = st.chat_input("Ask a question about students, attendance, or circulars...")
+        user_prompt = st.chat_input("Ask a question or give a faculty database command...")
         prompt = query_to_send or user_prompt
 
         if prompt:
             st.session_state.chat_messages.append({"role": "user", "content": prompt})
             try:
-                ai_res = requests.post(f"{API_URL}/ai/chat", headers=headers, json={"message": prompt})
+                ai_res = requests.post(f"{API_URL}/ai/chat", headers=headers, json={"message": prompt}, timeout=20)
                 if ai_res.status_code == 200:
                     data = ai_res.json()
                     reply_text = data["reply"]
@@ -925,7 +1001,8 @@ elif st.session_state.auth["role"] == "faculty":
                         reply_text += f"\n\n*(Executed Tool: `{data['tool_called']}`)*"
                     st.session_state.chat_messages.append({"role": "assistant", "content": reply_text})
                 else:
-                    st.session_state.chat_messages.append({"role": "assistant", "content": "Sorry, could not process request."})
+                    detail = ai_res.json().get("detail", "Could not process request.")
+                    st.session_state.chat_messages.append({"role": "assistant", "content": f"⚠️ {detail}"})
             except Exception as e:
                 st.session_state.chat_messages.append({"role": "assistant", "content": f"Connection error: {e}"})
 
@@ -965,6 +1042,10 @@ elif st.session_state.auth["role"] == "faculty":
                     """
                 )
                 st.info(f"💡 **Live Cloud Webhook Endpoint:** `{PUBLIC_API_URL}/webhook/whatsapp`")
+                st.success(
+                    "🔐 **Phone RBAC Active:** Only allowlisted Admin phone (`+91 9334049043`) can add/delete/edit records. "
+                    "All other verified phones (e.g., `+91 8076149043`) are strictly read-only."
+                )
             else:
                 st.markdown("### 🌐 Connect Your Real Phone (Meta WhatsApp Cloud API / ngrok)")
                 st.markdown(
@@ -1019,8 +1100,12 @@ elif st.session_state.auth["role"] == "faculty":
                 ]
 
             with st.form("wa_simulator_form", clear_on_submit=True):
-                phone_sender = st.text_input("Simulated Phone Number", value="+91 98765 43210")
-                wa_input = st.text_input("Type message as student on WhatsApp:", value=wa_prompt_val or "")
+                phone_sender = st.text_input(
+                    "Simulated Phone Number",
+                    value="+91 98765 43210",
+                    help="Use +91 9334049043 for Faculty Admin write commands; any other number (e.g., +91 8076149043) is read-only.",
+                )
+                wa_input = st.text_input("Type message as user on WhatsApp:", value=wa_prompt_val or "")
                 send_wa = st.form_submit_button("💬 Send to WhatsApp Webhook")
 
             if send_wa and wa_input:

@@ -1,5 +1,6 @@
 import hashlib
 import html
+import json
 import math
 import os
 import re
@@ -54,6 +55,9 @@ JWT_EXPIRE_MINUTES = int(os.getenv("JWT_EXPIRE_MINUTES", "120"))
 # Google Gemini API Configuration (Official Generative AI Engine)
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+
+# Authorized WhatsApp Faculty Admin allowlist (all other numbers are strictly read-only)
+DEFAULT_WHATSAPP_ADMIN_NUMBERS = "919334049043"
 
 # Configurable attendance eligibility threshold (%)
 ATTENDANCE_ELIGIBILITY_THRESHOLD = 75.0
@@ -431,6 +435,12 @@ class AIChatResponse(BaseModel):
     tool_data: Optional[dict] = None
     suggestions: List[str] = []
     model_used: Optional[str] = "gemini-2.5-flash"
+
+
+class WhatsAppBroadcastRequest(BaseModel):
+    audience: str = "All 7th Semester B.Tech CSE"
+    recipient_phones: List[str] = Field(default_factory=list)
+    message: str = Field(..., min_length=3, max_length=2000)
 
 
 class NoDuesItem(BaseModel):
@@ -852,17 +862,8 @@ def get_my_scorecard(
 # =====================================================================
 # PART 9: STUDENT CRUD ENDPOINTS (FACULTY ONLY)
 # =====================================================================
-@app.post(
-    "/students",
-    response_model=StudentResponse,
-    status_code=status.HTTP_201_CREATED,
-    tags=["Students"],
-)
-def create_student(
-    payload: StudentCreate,
-    db: Session = Depends(get_db),
-    _: UserDB = Depends(require_faculty),
-):
+def create_student_record(db: Session, payload: StudentCreate) -> tuple[StudentDB, str]:
+    """Validate and persist a new student along with their portal login account."""
     enr_clean = payload.enrollment_no.strip().upper()
     if db.query(StudentDB).filter(StudentDB.enrollment_no == enr_clean).first():
         raise HTTPException(
@@ -884,7 +885,6 @@ def create_student(
     db.add(new_student)
     db.flush()
 
-    # Create associated student login credentials
     uname = (
         payload.login_username.strip().lower()
         if payload.login_username
@@ -904,6 +904,29 @@ def create_student(
     )
     db.commit()
     db.refresh(new_student)
+    return new_student, uname
+
+
+def delete_student_record(db: Session, student: StudentDB) -> None:
+    """Delete a student along with dependent enrollments and portal credentials."""
+    db.query(EnrollmentDB).filter(EnrollmentDB.student_id == student.id).delete()
+    db.query(UserDB).filter(UserDB.student_id == student.id).delete()
+    db.delete(student)
+    db.commit()
+
+
+@app.post(
+    "/students",
+    response_model=StudentResponse,
+    status_code=status.HTTP_201_CREATED,
+    tags=["Students"],
+)
+def create_student(
+    payload: StudentCreate,
+    db: Session = Depends(get_db),
+    _: UserDB = Depends(require_faculty),
+):
+    new_student, _ = create_student_record(db, payload)
     return new_student
 
 
@@ -975,27 +998,15 @@ def delete_student(
         raise HTTPException(
             status_code=404, detail=f"Student ID {student_id} not found"
         )
-    db.query(EnrollmentDB).filter(EnrollmentDB.student_id == student.id).delete()
-    db.query(UserDB).filter(UserDB.student_id == student.id).delete()
-    db.delete(student)
-    db.commit()
+    delete_student_record(db, student)
     return {"message": f"Student ID {student_id} deleted successfully"}
 
 
 # =====================================================================
 # PART 10: COURSE CRUD ENDPOINTS
 # =====================================================================
-@app.post(
-    "/courses",
-    response_model=CourseResponse,
-    status_code=status.HTTP_201_CREATED,
-    tags=["Courses"],
-)
-def create_course(
-    payload: CourseCreate,
-    db: Session = Depends(get_db),
-    _: UserDB = Depends(require_faculty),
-):
+def create_course_record(db: Session, payload: CourseCreate) -> CourseDB:
+    """Validate and persist a new course offering."""
     code_clean = payload.code.strip().upper()
     if db.query(CourseDB).filter(CourseDB.code == code_clean).first():
         raise HTTPException(
@@ -1012,6 +1023,27 @@ def create_course(
     db.commit()
     db.refresh(course)
     return course
+
+
+def delete_course_record(db: Session, course: CourseDB) -> None:
+    """Delete a course and cascade-remove matching enrollments."""
+    db.query(EnrollmentDB).filter(EnrollmentDB.course_code == course.code).delete()
+    db.delete(course)
+    db.commit()
+
+
+@app.post(
+    "/courses",
+    response_model=CourseResponse,
+    status_code=status.HTTP_201_CREATED,
+    tags=["Courses"],
+)
+def create_course(
+    payload: CourseCreate,
+    db: Session = Depends(get_db),
+    _: UserDB = Depends(require_faculty),
+):
+    return create_course_record(db, payload)
 
 
 @app.get("/courses", response_model=List[CourseResponse], tags=["Courses"])
@@ -1052,9 +1084,7 @@ def delete_course(
         raise HTTPException(
             status_code=404, detail=f"Course ID {course_id} not found"
         )
-    db.query(EnrollmentDB).filter(EnrollmentDB.course_code == course.code).delete()
-    db.delete(course)
-    db.commit()
+    delete_course_record(db, course)
     return {"message": f"Course ID {course_id} deleted successfully"}
 
 
@@ -1085,6 +1115,52 @@ def validate_marks_and_attendance(
         )
 
 
+def create_enrollment_record(
+    db: Session,
+    student: StudentDB,
+    course: CourseDB,
+    internal_marks: float = 0.0,
+    external_marks: float = 0.0,
+    classes_held: int = 0,
+    classes_attended: int = 0,
+) -> EnrollmentDB:
+    """Validate bounds/uniqueness and persist an enrollment row."""
+    existing = (
+        db.query(EnrollmentDB)
+        .filter(
+            EnrollmentDB.student_id == student.id,
+            EnrollmentDB.course_code == course.code,
+        )
+        .first()
+    )
+    if existing:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Student ID {student.id} is already enrolled in '{course.code}'",
+        )
+
+    validate_marks_and_attendance(
+        course,
+        internal_marks,
+        external_marks,
+        classes_held,
+        classes_attended,
+    )
+
+    enr = EnrollmentDB(
+        student_id=student.id,
+        course_code=course.code,
+        internal_marks=internal_marks,
+        external_marks=external_marks,
+        classes_held=classes_held,
+        classes_attended=classes_attended,
+    )
+    db.add(enr)
+    db.commit()
+    db.refresh(enr)
+    return enr
+
+
 @app.post(
     "/enrollments",
     response_model=EnrollmentDetailResponse,
@@ -1111,39 +1187,15 @@ def create_enrollment(
             status_code=404, detail=f"Course '{code_clean}' not found"
         )
 
-    existing = (
-        db.query(EnrollmentDB)
-        .filter(
-            EnrollmentDB.student_id == student.id,
-            EnrollmentDB.course_code == code_clean,
-        )
-        .first()
-    )
-    if existing:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Student ID {student.id} is already enrolled in '{code_clean}'",
-        )
-
-    validate_marks_and_attendance(
+    enr = create_enrollment_record(
+        db,
+        student,
         course,
-        payload.internal_marks,
-        payload.external_marks,
-        payload.classes_held,
-        payload.classes_attended,
-    )
-
-    enr = EnrollmentDB(
-        student_id=student.id,
-        course_code=code_clean,
         internal_marks=payload.internal_marks,
         external_marks=payload.external_marks,
         classes_held=payload.classes_held,
         classes_attended=payload.classes_attended,
     )
-    db.add(enr)
-    db.commit()
-    db.refresh(enr)
     return build_enrollment_detail(enr, student, course)
 
 
@@ -1502,6 +1554,536 @@ def generate_gemini_response(prompt: str, system_instruction: str = JAMIA_SYSTEM
         return None
 
 
+def _extract_mutation_with_gemini(
+    message: str, all_students: List[StudentDB], all_courses: List[CourseDB]
+) -> Optional[dict]:
+    """Use Gemini structured JSON extraction as fallback for natural-language write commands."""
+    api_key = os.getenv("GEMINI_API_KEY", GEMINI_API_KEY)
+    if not api_key:
+        return None
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={api_key}"
+    student_hints = [f"{s.name} ({s.enrollment_no})" for s in all_students]
+    course_hints = [f"{c.code}: {c.title}" for c in all_courses]
+    prompt = (
+        "Extract a single database command from this message as strict JSON. "
+        "Allowed actions: add_student, delete_student, add_course, delete_course, "
+        "enroll_student, mark_attendance, update_marks.\n"
+        f"Existing students: {student_hints}\n"
+        f"Existing courses: {course_hints}\n"
+        f"User message: {message}\n"
+        "Return JSON keys only (null if absent): "
+        "action, student_name, enrollment_no, email, semester, course_code, "
+        "course_title, credits, is_present, count, internal_marks, external_marks."
+    )
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"responseMimeType": "application/json"},
+    }
+    try:
+        res = requests.post(url, json=payload, timeout=8)
+        if res.status_code == 200:
+            parts = (
+                res.json()
+                .get("candidates", [{}])[0]
+                .get("content", {})
+                .get("parts", [])
+            )
+            if parts and "text" in parts[0]:
+                parsed = json.loads(parts[0]["text"])
+                if isinstance(parsed, dict):
+                    return parsed
+    except Exception:
+        return None
+    return None
+
+
+def _resolve_student_target(
+    text_query: str, all_students: List[StudentDB]
+) -> tuple[Optional[StudentDB], List[StudentDB]]:
+    """Resolve student by enrollment number, exact full name, or unique first name."""
+    q = text_query.lower().strip()
+    if not q:
+        return None, []
+    for s in all_students:
+        if s.enrollment_no.lower() in q:
+            return s, [s]
+    full_matches = [s for s in all_students if s.name.lower() in q]
+    if len(full_matches) == 1:
+        return full_matches[0], full_matches
+    if len(full_matches) > 1:
+        return None, full_matches
+    first_matches = [
+        s for s in all_students if re.search(rf"\b{re.escape(s.name.split()[0].lower())}\b", q)
+    ]
+    if len(first_matches) == 1:
+        return first_matches[0], first_matches
+    return None, first_matches
+
+
+COURSE_ALIAS_MAP = {
+    "java": "BTCSE-702",
+    "advance java": "BTCSE-702",
+    "advanced java": "BTCSE-702",
+    "adbms": "BTCSE-704",
+    "dbms": "BTCSE-704",
+    "advanced dbms": "BTCSE-704",
+    "encryption": "BTCSE-703",
+    "compression": "BTCSE-703",
+    "dec": "BTCSE-703",
+    "crypto": "BTCSE-703",
+    "data science": "BTCSE-DED51",
+    "ded51": "BTCSE-DED51",
+}
+
+
+def _resolve_course_target(text_query: str, all_courses: List[CourseDB]) -> Optional[CourseDB]:
+    """Resolve course by code (hyphen-insensitive), title match, or departmental alias."""
+    q = text_query.lower().strip()
+    if not q:
+        return None
+    q_compact = q.replace("-", "")
+    for c in all_courses:
+        if c.code.lower() in q or c.code.lower().replace("-", "") in q_compact:
+            return c
+    for c in all_courses:
+        if c.title.lower() in q:
+            return c
+    for alias, code in COURSE_ALIAS_MAP.items():
+        if re.search(rf"\b{re.escape(alias)}\b", q):
+            matched = next((c for c in all_courses if c.code == code), None)
+            if matched:
+                return matched
+    return None
+
+
+def _detect_mutation_kind(
+    q: str, all_students: List[StudentDB], all_courses: List[CourseDB]
+) -> Optional[str]:
+    """Classify write intents cleanly without catching read-only informational questions."""
+    if q.startswith(("what ", "why ", "how ", "when ", "who ", "which ")):
+        return None
+    has_student_match, _ = _resolve_student_target(q, all_students)
+    has_course_match = _resolve_course_target(q, all_courses)
+
+    if re.search(r"\b(delete|remove)\b.*\b(student)\b", q) or (
+        re.search(r"\b(delete|remove)\b", q) and has_student_match is not None and not re.search(r"\b(course|subject)\b", q)
+    ):
+        return "delete_student"
+    if re.search(r"\b(delete|remove|drop)\b.*\b(course|subject)\b", q) or (
+        re.search(r"\b(delete|remove|drop)\b", q) and has_course_match is not None
+    ):
+        return "delete_course"
+    if re.search(r"\b(add|create|register|onboard)\b.*\b(course|subject)\b", q):
+        return "add_course"
+    if (
+        re.search(r"\b(add|create|register|onboard)\b.*\bstudent\b", q)
+        or (
+            re.search(r"\b(add|create|register|onboard)\b", q)
+            and ("enr-" in q or re.search(r"\benrollment\b", q) or "@" in q)
+        )
+    ):
+        return "add_student"
+    if re.search(r"\b(mark|record|log|add)\b.*\b(present|absent)\b", q) or (
+        re.search(r"\b(mark|record|log)\b", q)
+        and re.search(r"\b(attendance|class|classes|lecture|lectures)\b", q)
+    ):
+        return "mark_attendance"
+    if re.search(r"\b(update|set|change|edit|modify|give)\b", q) and re.search(
+        r"\b(internal|external|marks?|score)\b", q
+    ):
+        return "update_marks"
+    if re.search(r"\benroll\b", q) and (has_course_match is not None or re.search(r"\b(in|into)\b", q)):
+        return "enroll_student"
+    return None
+
+
+def _ai_add_student(db: Session, message: str, all_students: List[StudentDB]) -> AIChatResponse:
+    email_m = re.search(r"[\w.+-]+@[\w-]+\.[\w.-]+", message)
+    enr_m = re.search(
+        r"(?:\b(?:enr(?:oll(?:ment)?)?(?:\s*no\.?)?)\s*[:=#-]?\s*([A-Za-z0-9-]+)|\b(ENR-[A-Za-z0-9-]+)\b)",
+        message,
+        re.IGNORECASE,
+    )
+    sem_m = re.search(r"\bsem(?:ester)?\s*[:=#-]?\s*([1-8])\b", message, re.IGNORECASE)
+
+    email_val = email_m.group(0).strip() if email_m else None
+    enr_val = (enr_m.group(1) or enr_m.group(2)).strip().upper() if enr_m else None
+    if enr_val in {"NO", "IS", "NUMBER", "ID"}:
+        enr_val = None
+    sem_val = int(sem_m.group(1)) if sem_m else 7
+
+    cleaned = message
+    if email_m:
+        cleaned = cleaned.replace(email_m.group(0), " ")
+    if enr_m:
+        cleaned = cleaned.replace(enr_m.group(0), " ")
+    if sem_m:
+        cleaned = cleaned.replace(sem_m.group(0), " ")
+
+    cleaned = re.sub(
+        r"\b(please|kindly|add|create|register|onboard|new|a|the|student|named?|with|and|email|mail|id|enrollment|enroll|enr|no|number|semester|sem|for|to|database|db)\b",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    candidate_name = re.sub(r"[^A-Za-z\s]", " ", cleaned)
+    candidate_name = re.sub(r"\s+", " ", candidate_name).strip()
+
+    if len(candidate_name) < 2:
+        gem = _extract_mutation_with_gemini(message, all_students, db.query(CourseDB).all())
+        if gem:
+            candidate_name = (gem.get("student_name") or "").strip()
+            enr_val = enr_val or ((gem.get("enrollment_no") or "").strip().upper() or None)
+            email_val = email_val or ((gem.get("email") or "").strip() or None)
+            if gem.get("semester"):
+                sem_val = int(gem["semester"])
+
+    if len(candidate_name) < 2:
+        return AIChatResponse(
+            reply="⚠️ Please provide the student's name (e.g., `Add student Kabir Khan enrollment ENR-2023-105 email kabir@example.edu`).",
+            tool_called="ai_add_student",
+            model_used="local-rules-engine",
+        )
+
+    if not enr_val:
+        next_num = 101 + db.query(StudentDB).count()
+        while db.query(StudentDB).filter(StudentDB.enrollment_no == f"ENR-2026-{next_num}").first():
+            next_num += 1
+        enr_val = f"ENR-2026-{next_num}"
+
+    if not email_val:
+        slug = re.sub(r"\s+", ".", candidate_name.lower())
+        candidate_email = f"{slug}@example.edu"
+        if db.query(StudentDB).filter(StudentDB.email == candidate_email).first():
+            candidate_email = f"{slug}.{enr_val.lower()}@example.edu"
+        email_val = candidate_email
+
+    payload = StudentCreate(
+        enrollment_no=enr_val,
+        name=candidate_name,
+        email=email_val,
+        semester=sem_val,
+    )
+    created, login_uname = create_student_record(db, payload)
+    return AIChatResponse(
+        reply=(
+            f"✅ **Student Added to Departmental Database**\n\n"
+            f"- **Name:** {created.name}\n"
+            f"- **Enrollment No:** `{created.enrollment_no}`\n"
+            f"- **Email:** `{created.email}` | **Semester:** {created.semester}\n"
+            f"- **Portal Login:** `{login_uname}` (default password: `student123`)"
+        ),
+        tool_called="ai_add_student",
+        tool_data={"student_id": created.id, "enrollment_no": created.enrollment_no, "username": login_uname},
+        model_used="local-rules-engine",
+    )
+
+
+def _ai_delete_student(db: Session, message: str, all_students: List[StudentDB]) -> AIChatResponse:
+    target, matches = _resolve_student_target(message, all_students)
+    if not target and len(matches) > 1:
+        opts = ", ".join([f"{m.name} (`{m.enrollment_no}`)" for m in matches])
+        return AIChatResponse(
+            reply=f"⚠️ Multiple students matched: {opts}. Please specify the exact enrollment number to delete.",
+            tool_called="ai_delete_student",
+            model_used="local-rules-engine",
+        )
+    if not target:
+        return AIChatResponse(
+            reply="⚠️ Student not found in the database. Specify the student's full name or enrollment number (e.g., `Delete student ENR-2023-105`).",
+            tool_called="ai_delete_student",
+            model_used="local-rules-engine",
+        )
+    deleted_name, deleted_enr, deleted_id = target.name, target.enrollment_no, target.id
+    delete_student_record(db, target)
+    return AIChatResponse(
+        reply=(
+            f"🗑️ **Student Record Deleted**\n\n"
+            f"Removed **{deleted_name}** (`{deleted_enr}`) along with linked enrollments and login credentials."
+        ),
+        tool_called="ai_delete_student",
+        tool_data={"deleted_student_id": deleted_id, "enrollment_no": deleted_enr},
+        model_used="local-rules-engine",
+    )
+
+
+def _ai_mark_attendance(db: Session, message: str, all_students: List[StudentDB]) -> AIChatResponse:
+    q = message.lower()
+    all_courses = db.query(CourseDB).all()
+    student, matches = _resolve_student_target(q, all_students)
+    if not student and len(matches) > 1:
+        opts = ", ".join([f"{m.name} (`{m.enrollment_no}`)" for m in matches])
+        return AIChatResponse(
+            reply=f"⚠️ Multiple students matched ({opts}). Please include the enrollment number.",
+            tool_called="ai_mark_attendance",
+            model_used="local-rules-engine",
+        )
+
+    course = _resolve_course_target(q, all_courses)
+    count_m = re.search(r"\b(\d{1,2})\s*(?:times?|lectures?|classes?|sessions?)\b", q)
+    count = int(count_m.group(1)) if count_m else 1
+    if count < 1 or count > 50:
+        return AIChatResponse(
+            reply="⚠️ Attendance count per command must be between 1 and 50.",
+            tool_called="ai_mark_attendance",
+            model_used="local-rules-engine",
+        )
+
+    if re.search(r"\babsent\b", q):
+        is_present = False
+    elif re.search(r"\bpresent\b", q):
+        is_present = True
+    else:
+        return AIChatResponse(
+            reply="⚠️ Please specify `present` or `absent` (e.g., `Mark Diya Patel present in BTCSE-704`).",
+            tool_called="ai_mark_attendance",
+            model_used="local-rules-engine",
+        )
+
+    if not student or not course:
+        gem = _extract_mutation_with_gemini(message, all_students, all_courses)
+        if gem:
+            if not student:
+                student, _ = _resolve_student_target(
+                    f"{gem.get('student_name', '')} {gem.get('enrollment_no', '')}",
+                    all_students,
+                )
+            if not course and gem.get("course_code"):
+                course = _resolve_course_target(str(gem["course_code"]), all_courses)
+
+    if not student:
+        return AIChatResponse(
+            reply="⚠️ Could not identify which student to mark attendance for.",
+            tool_called="ai_mark_attendance",
+            model_used="local-rules-engine",
+        )
+
+    student_enrs = db.query(EnrollmentDB).filter(EnrollmentDB.student_id == student.id).all()
+    if not course and len(student_enrs) == 1:
+        course = db.query(CourseDB).filter(CourseDB.code == student_enrs[0].course_code).first()
+    if not course:
+        enrolled_codes = ", ".join([e.course_code for e in student_enrs]) or "None"
+        return AIChatResponse(
+            reply=f"⚠️ Please specify the course code for **{student.name}** (Enrolled in: `{enrolled_codes}`).",
+            tool_called="ai_mark_attendance",
+            model_used="local-rules-engine",
+        )
+
+    enr = (
+        db.query(EnrollmentDB)
+        .filter(EnrollmentDB.student_id == student.id, EnrollmentDB.course_code == course.code)
+        .first()
+    )
+    if not enr:
+        return AIChatResponse(
+            reply=f"⚠️ **{student.name}** is not enrolled in `{course.code}`. Say `Enroll {student.name} in {course.code}` first.",
+            tool_called="ai_mark_attendance",
+            model_used="local-rules-engine",
+        )
+
+    enr.classes_held += count
+    if is_present:
+        enr.classes_attended += count
+    db.commit()
+
+    pct, status_str = calculate_attendance_metrics(enr.classes_attended, enr.classes_held)
+    sc = build_student_scorecard(db, student)
+    status_word = "PRESENT" if is_present else "ABSENT"
+    return AIChatResponse(
+        reply=(
+            f"✅ **Attendance Updated ({status_word} × {count})**\n\n"
+            f"- **Student:** {student.name} (`{student.enrollment_no}`)\n"
+            f"- **Course:** `{course.code}` ({course.title})\n"
+            f"- **Updated Subject Attendance:** {enr.classes_attended}/{enr.classes_held} (**{pct}%** — {status_str})\n"
+            f"- **New Overall Attendance:** `{sc.overall_attendance_percentage}%` (**{sc.overall_attendance_eligibility}**)"
+        ),
+        tool_called="ai_mark_attendance",
+        tool_data={
+            "student_id": student.id,
+            "course_code": course.code,
+            "classes_attended": enr.classes_attended,
+            "classes_held": enr.classes_held,
+            "overall_attendance": sc.overall_attendance_percentage,
+        },
+        model_used="local-rules-engine",
+    )
+
+
+def _ai_update_marks(db: Session, message: str, all_students: List[StudentDB]) -> AIChatResponse:
+    q = message.lower()
+    all_courses = db.query(CourseDB).all()
+    student, _ = _resolve_student_target(q, all_students)
+    course = _resolve_course_target(q, all_courses)
+
+    int_m = re.search(r"\binternal(?:\s*marks?)?\s*(?:to|=|:|\s)\s*(-?\d+(?:\.\d+)?)", q)
+    ext_m = re.search(r"\bexternal(?:\s*marks?)?\s*(?:to|=|:|\s)\s*(-?\d+(?:\.\d+)?)", q)
+
+    if not student or not course or (not int_m and not ext_m):
+        gem = _extract_mutation_with_gemini(message, all_students, all_courses)
+        if gem:
+            if not student:
+                student, _ = _resolve_student_target(
+                    f"{gem.get('student_name', '')} {gem.get('enrollment_no', '')}", all_students
+                )
+            if not course and gem.get("course_code"):
+                course = _resolve_course_target(str(gem["course_code"]), all_courses)
+            if not int_m and gem.get("internal_marks") is not None:
+                int_val = float(gem["internal_marks"])
+            else:
+                int_val = float(int_m.group(1)) if int_m else None
+            if not ext_m and gem.get("external_marks") is not None:
+                ext_val = float(gem["external_marks"])
+            else:
+                ext_val = float(ext_m.group(1)) if ext_m else None
+        else:
+            int_val = float(int_m.group(1)) if int_m else None
+            ext_val = float(ext_m.group(1)) if ext_m else None
+    else:
+        int_val = float(int_m.group(1)) if int_m else None
+        ext_val = float(ext_m.group(1)) if ext_m else None
+
+    if not student or not course or (int_val is None and ext_val is None):
+        return AIChatResponse(
+            reply="⚠️ Specify student, course, and internal/external marks (e.g., `Update Diya Patel marks in BTCSE-704 internal 35 external 50`).",
+            tool_called="ai_update_marks",
+            model_used="local-rules-engine",
+        )
+
+    enr = (
+        db.query(EnrollmentDB)
+        .filter(EnrollmentDB.student_id == student.id, EnrollmentDB.course_code == course.code)
+        .first()
+    )
+    if not enr:
+        return AIChatResponse(
+            reply=f"⚠️ **{student.name}** is not enrolled in `{course.code}`.",
+            tool_called="ai_update_marks",
+            model_used="local-rules-engine",
+        )
+
+    new_int = int_val if int_val is not None else enr.internal_marks
+    new_ext = ext_val if ext_val is not None else enr.external_marks
+    validate_marks_and_attendance(course, new_int, new_ext, enr.classes_held, enr.classes_attended)
+
+    enr.internal_marks = new_int
+    enr.external_marks = new_ext
+    db.commit()
+
+    sc = build_student_scorecard(db, student)
+    pct, grade, _ = calculate_grade_and_points(new_int + new_ext, course.max_internal + course.max_external)
+    return AIChatResponse(
+        reply=(
+            f"✅ **Marks Updated**\n\n"
+            f"- **Student:** {student.name} (`{student.enrollment_no}`)\n"
+            f"- **Course:** `{course.code}` ({course.title})\n"
+            f"- **Scores:** Internal `{new_int}/{course.max_internal}` + External `{new_ext}/{course.max_external}` = **{new_int + new_ext}** ({pct}%, Grade **{grade}**)\n"
+            f"- **New Calculated SGPA:** `{sc.sgpa:.2f}`"
+        ),
+        tool_called="ai_update_marks",
+        tool_data={"student_id": student.id, "course_code": course.code, "sgpa": sc.sgpa},
+        model_used="local-rules-engine",
+    )
+
+
+def _ai_enroll_student(db: Session, message: str, all_students: List[StudentDB]) -> AIChatResponse:
+    all_courses = db.query(CourseDB).all()
+    student, _ = _resolve_student_target(message, all_students)
+    course = _resolve_course_target(message, all_courses)
+    if not student or not course:
+        return AIChatResponse(
+            reply="⚠️ Specify both an existing student and course code (e.g., `Enroll Rohan Verma in BTCSE-702`).",
+            tool_called="ai_enroll_student",
+            model_used="local-rules-engine",
+        )
+    enr = create_enrollment_record(db, student, course)
+    return AIChatResponse(
+        reply=f"✅ Enrolled **{student.name}** (`{student.enrollment_no}`) in `{course.code}` ({course.title}).",
+        tool_called="ai_enroll_student",
+        tool_data={"enrollment_id": enr.id, "student_id": student.id, "course_code": course.code},
+        model_used="local-rules-engine",
+    )
+
+
+def _ai_course_mutation(db: Session, kind: str, message: str) -> AIChatResponse:
+    all_courses = db.query(CourseDB).all()
+    if kind == "delete_course":
+        course = _resolve_course_target(message, all_courses)
+        if not course:
+            return AIChatResponse(
+                reply="⚠️ Course not found. Specify a valid course code (e.g., `Delete course BTCSE-708`).",
+                tool_called="ai_delete_course",
+                model_used="local-rules-engine",
+            )
+        code, title, cid = course.code, course.title, course.id
+        delete_course_record(db, course)
+        return AIChatResponse(
+            reply=f"🗑️ Deleted course `{code}` ({title}) and its enrollments.",
+            tool_called="ai_delete_course",
+            tool_data={"deleted_course_id": cid, "code": code},
+            model_used="local-rules-engine",
+        )
+
+    code_m = re.search(r"\b([A-Za-z]{2,8}-[A-Za-z0-9]{2,6})\b", message)
+    cred_m = re.search(r"\b(\d{1,2})\s*credits?\b", message, re.IGNORECASE)
+    if not code_m:
+        return AIChatResponse(
+            reply="⚠️ Specify a course code like `BTCSE-708` (e.g., `Add course BTCSE-708 Cloud Computing 4 credits`).",
+            tool_called="ai_add_course",
+            model_used="local-rules-engine",
+        )
+    code_val = code_m.group(1).upper()
+    credits_val = int(cred_m.group(1)) if cred_m else 4
+    title_clean = message.replace(code_m.group(0), " ")
+    if cred_m:
+        title_clean = title_clean.replace(cred_m.group(0), " ")
+    title_clean = re.sub(
+        r"\b(please|add|create|new|course|subject|with|credits?|titled?)\b",
+        " ",
+        title_clean,
+        flags=re.IGNORECASE,
+    )
+    title_clean = re.sub(r"\s+", " ", title_clean).strip(" :-,.") or f"Course {code_val}"
+    created = create_course_record(
+        db, CourseCreate(code=code_val, title=title_clean, credits=credits_val)
+    )
+    return AIChatResponse(
+        reply=f"✅ Added course `{created.code}` — **{created.title}** ({created.credits} credits).",
+        tool_called="ai_add_course",
+        tool_data={"course_id": created.id, "code": created.code},
+        model_used="local-rules-engine",
+    )
+
+
+def _execute_ai_mutation(
+    db: Session, kind: str, message: str, all_students: List[StudentDB]
+) -> AIChatResponse:
+    """Execute an authorized faculty database write command with full schema validation."""
+    try:
+        if kind == "add_student":
+            return _ai_add_student(db, message, all_students)
+        if kind == "delete_student":
+            return _ai_delete_student(db, message, all_students)
+        if kind == "mark_attendance":
+            return _ai_mark_attendance(db, message, all_students)
+        if kind == "update_marks":
+            return _ai_update_marks(db, message, all_students)
+        if kind == "enroll_student":
+            return _ai_enroll_student(db, message, all_students)
+        return _ai_course_mutation(db, kind, message)
+    except HTTPException as exc:
+        return AIChatResponse(
+            reply=f"⚠️ Cannot complete action: {exc.detail}",
+            tool_called=f"ai_{kind}",
+            model_used="local-rules-engine",
+        )
+    except ValueError as exc:
+        return AIChatResponse(
+            reply=f"⚠️ Validation error: {exc}",
+            tool_called=f"ai_{kind}",
+            model_used="local-rules-engine",
+        )
+
+
 def run_ai_tool_calling_agent(
     db: Session,
     message: str,
@@ -1510,6 +2092,29 @@ def run_ai_tool_calling_agent(
 ) -> AIChatResponse:
     q = message.lower().strip()
     all_students = db.query(StudentDB).all()
+    all_courses = db.query(CourseDB).all()
+
+    # Check Database Mutation / Write Intent FIRST (Strict RBAC Enforced!)
+    mutation_kind = _detect_mutation_kind(q, all_students, all_courses)
+    if mutation_kind:
+        if caller_role == "student":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Students are not authorized to add, update, or delete departmental records",
+            )
+        if caller_role != "faculty":
+            return AIChatResponse(
+                reply=(
+                    "🚫 *Access Denied (Read-Only Phone)*\n\n"
+                    "Your phone number only has permission to query and retrieve academic data.\n"
+                    "Adding students, marking attendance, editing marks, or deleting records is restricted to authorized Faculty Admin numbers."
+                ),
+                tool_called="rbac_write_blocked",
+                tool_data={"allowed": False, "requested_action": mutation_kind},
+                model_used="rbac-guard",
+            )
+        return _execute_ai_mutation(db, mutation_kind, message, all_students)
+
     named_student = next(
         (
             s
@@ -2111,6 +2716,121 @@ def ai_chat_endpoint(
 # PART 12: WHATSAPP WEBHOOK GATEWAY (META CLOUD API & MOBILE SIMULATOR)
 # =====================================================================
 
+def normalize_phone_digits(raw: str) -> str:
+    return re.sub(r"\D", "", str(raw or ""))
+
+
+def is_whatsapp_admin(sender_number: str) -> bool:
+    """Return True strictly when sender matches WHATSAPP_ADMIN_NUMBERS allowlist."""
+    admin_raw = os.getenv("WHATSAPP_ADMIN_NUMBERS", DEFAULT_WHATSAPP_ADMIN_NUMBERS)
+    sender_digits = normalize_phone_digits(sender_number)
+    if not sender_digits:
+        return False
+    for entry in admin_raw.split(","):
+        admin_digits = normalize_phone_digits(entry)
+        if not admin_digits:
+            continue
+        if sender_digits == admin_digits:
+            return True
+        if len(admin_digits) == 10 and sender_digits == f"91{admin_digits}":
+            return True
+        if len(sender_digits) == 10 and admin_digits == f"91{sender_digits}":
+            return True
+    return False
+
+
+async def send_meta_whatsapp_text(
+    recipient_phone: str, body: str, phone_number_id_override: Optional[str] = None
+) -> dict:
+    """Send a text message via Meta WhatsApp Cloud API Graph v21.0."""
+    load_dotenv(override=True)
+    meta_token = os.getenv("META_WHATSAPP_TOKEN") or os.getenv("WHATSAPP_TOKEN")
+    phone_id = phone_number_id_override or os.getenv("META_PHONE_NUMBER_ID")
+    recipient = normalize_phone_digits(recipient_phone)
+    if not (meta_token and phone_id and recipient):
+        return {
+            "recipient": recipient or recipient_phone,
+            "ok": False,
+            "status_code": 0,
+            "detail": "Missing META_WHATSAPP_TOKEN, META_PHONE_NUMBER_ID, or valid recipient phone.",
+        }
+    graph_url = f"https://graph.facebook.com/v21.0/{phone_id}/messages"
+    headers = {
+        "Authorization": f"Bearer {meta_token}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "messaging_product": "whatsapp",
+        "to": recipient,
+        "type": "text",
+        "text": {"body": body},
+    }
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as http_client:
+            resp = await http_client.post(graph_url, headers=headers, json=payload)
+            print(f"[Meta Cloud API] Sent message to {recipient}, status: {resp.status_code}, response: {resp.text}")
+            return {
+                "recipient": recipient,
+                "ok": 200 <= resp.status_code < 300,
+                "status_code": resp.status_code,
+                "detail": resp.text,
+            }
+    except Exception as e:
+        print(f"[Meta Cloud API Error] Failed to send message: {e}")
+        return {"recipient": recipient, "ok": False, "status_code": 0, "detail": str(e)}
+
+
+@app.post("/broadcast/whatsapp", tags=["WhatsApp Integration"])
+async def broadcast_whatsapp_notice(
+    payload: WhatsAppBroadcastRequest,
+    db: Session = Depends(get_db),
+    _: UserDB = Depends(require_faculty),
+):
+    """Faculty-only live broadcast endpoint: filters DB students and sends via Meta Cloud API."""
+    all_students = db.query(StudentDB).all()
+    matched_students = []
+    aud = payload.audience.lower()
+    for s in all_students:
+        sc = build_student_scorecard(db, s)
+        if "shortage" in aud and sc.overall_attendance_eligibility != "Shortage":
+            continue
+        if "honor" in aud and sc.sgpa < 8.5:
+            continue
+        matched_students.append(
+            {
+                "id": s.id,
+                "name": s.name,
+                "enrollment_no": s.enrollment_no,
+                "sgpa": sc.sgpa,
+                "attendance_percentage": sc.overall_attendance_percentage,
+                "eligibility": sc.overall_attendance_eligibility,
+            }
+        )
+
+    raw_phones = payload.recipient_phones or [DEFAULT_WHATSAPP_ADMIN_NUMBERS]
+    unique_phones = []
+    for p in raw_phones:
+        norm = normalize_phone_digits(p)
+        if len(norm) == 10:
+            norm = f"91{norm}"
+        if norm and norm not in unique_phones:
+            unique_phones.append(norm)
+
+    delivery_results = []
+    for phone in unique_phones:
+        res = await send_meta_whatsapp_text(phone, payload.message)
+        delivery_results.append(res)
+
+    return {
+        "audience": payload.audience,
+        "matched_students": matched_students,
+        "sent_count": sum(1 for r in delivery_results if r["ok"]),
+        "failed_count": sum(1 for r in delivery_results if not r["ok"]),
+        "delivery_results": delivery_results,
+        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
 @app.post("/webhook/whatsapp", tags=["WhatsApp Integration"])
 async def whatsapp_webhook_post(
     request: Request,
@@ -2118,7 +2838,7 @@ async def whatsapp_webhook_post(
 ):
     """
     Unified WhatsApp Webhook Gateway:
-    - Supports Meta WhatsApp Cloud API (inbound JSON -> Gemini -> Meta Graph API reply).
+    - Supports Meta WhatsApp Cloud API (inbound JSON -> RBAC -> AI -> Meta Graph API reply).
     - Supports Streamlit In-App Simulator (format=json).
     - Supports standard XML markup for mobile gateways.
     """
@@ -2172,39 +2892,21 @@ async def whatsapp_webhook_post(
             return {"status": "ok", "detail": "receipt acknowledged"}
         incoming_text = "help"
 
-    # Run through Gemini-powered AI engine with live database context
-    ai_res = run_ai_tool_calling_agent(db, incoming_text)
+    # Enforce Phone-Number RBAC: strictly allowlisted admin numbers get write privileges; others are read-only
+    wa_role = "faculty" if is_whatsapp_admin(sender_number) else "whatsapp_readonly"
+    ai_res = run_ai_tool_calling_agent(db, incoming_text, caller_role=wa_role)
     reply_body = ai_res.reply
 
     # Handle Meta WhatsApp Cloud API outbound reply
     if is_meta_cloud:
-        load_dotenv(override=True)
-        meta_token = os.getenv("META_WHATSAPP_TOKEN") or os.getenv("WHATSAPP_TOKEN")
-        phone_id = phone_number_id or os.getenv("META_PHONE_NUMBER_ID")
-        if meta_token and phone_id and sender_number:
-            try:
-                recipient = re.sub(r"\D", "", str(sender_number))
-                graph_url = f"https://graph.facebook.com/v21.0/{phone_id}/messages"
-                headers = {
-                    "Authorization": f"Bearer {meta_token}",
-                    "Content-Type": "application/json",
-                }
-                payload = {
-                    "messaging_product": "whatsapp",
-                    "to": recipient,
-                    "type": "text",
-                    "text": {"body": reply_body},
-                }
-                async with httpx.AsyncClient(timeout=15.0) as http_client:
-                    resp = await http_client.post(graph_url, headers=headers, json=payload)
-                    print(f"[Meta Cloud API] Sent message to {recipient}, status: {resp.status_code}, response: {resp.text}")
-            except Exception as e:
-                print(f"[Meta Cloud API Error] Failed to send message: {e}")
+        if sender_number:
+            await send_meta_whatsapp_text(sender_number, reply_body, phone_number_id)
 
         return {
             "status": "delivered",
             "gateway": "meta_cloud_api",
             "sender": sender_number,
+            "access_role": wa_role,
             "reply": reply_body,
             "model_used": ai_res.model_used,
             "tool_called": ai_res.tool_called,
@@ -2228,6 +2930,7 @@ async def whatsapp_webhook_post(
         return {
             "status": "delivered",
             "sender": sender_number,
+            "access_role": wa_role,
             "incoming_message": incoming_text,
             "reply": reply_body,
             "model_used": ai_res.model_used,

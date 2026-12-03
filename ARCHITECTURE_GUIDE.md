@@ -32,7 +32,8 @@ flowchart LR
   - Faculty-only CRUD, `/analytics/department`, and `/attendance/batch-register` require `require_faculty` (`HTTP 403` for students).
   - Student self-service routes (`/me/scorecard`, `/me/recovery-calculator`, `/me/admit-card`, `/me/no-dues`) derive identity strictly from the verified JWT payload.
   - Web Query Assistant (`POST /ai/chat`) requires `get_current_user` (`HTTP 401` when unauthenticated) and restricts student callers to their own scorecard, own attendance recovery calculation, and general illustrative FAQ responses (`HTTP 403` for department-wide shortages, department analytics, circular drafting, or peer records).
-  - **Demonstration Webhook Scope:** `POST /webhook/whatsapp` is kept open without per-caller JWT login for Meta Cloud API and in-app simulator testing (a production rollout would bind sender phone numbers to verified accounts and validate `X-Hub-Signature-256`).
+  - **WhatsApp Phone-Number RBAC (`WHATSAPP_ADMIN_NUMBERS`):** `POST /webhook/whatsapp` inspects the normalized sender phone number. Strictly allowlisted Faculty Admin numbers (`919334049043` default) hold full read+write execution privileges (add/delete student, enroll, mark attendance, update marks). All other verified/unknown numbers (e.g., `918076149043`) receive `whatsapp_readonly` role enforcement—permitted to retrieve academic queries but deterministically blocked (`rbac_write_blocked`) from modifying any records.
+  - **Live Faculty Broadcast (`POST /broadcast/whatsapp`):** Protected by `require_faculty`; filters real PostgreSQL/SQLite student cohorts and sends notices directly through Meta Cloud API `v21.0`.
 
 ---
 
@@ -61,7 +62,7 @@ The 75% attendance threshold, 10-point grade scale (`O=10` down to `F=0`), demon
 
 ## 6. Verification Status
 
-- **Automated Test Suite (`test_main.py`):** **30 out of 30 pytest cases** (`TC-01` through `TC-30`) passing against an isolated temporary SQLite database.
+- **Automated Test Suite (`test_main.py`):** **35 out of 35 pytest cases** (`TC-01` through `TC-35`) passing against an isolated temporary SQLite database.
 - **Live Cloud Deployment (`Railway production`):**
   - Web Portal: `https://jamia-sms-web-production.up.railway.app`
   - Backend API: `https://jamia-sms-api-production.up.railway.app` (`GET /health` verified `200 OK` with `"database": "postgresql"`)
