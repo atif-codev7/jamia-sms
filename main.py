@@ -1546,12 +1546,36 @@ def generate_gemini_response(prompt: str, system_instruction: str = JAMIA_SYSTEM
             data = res.json()
             candidates = data.get("candidates", [])
             if candidates:
+                finish_reason = candidates[0].get("finishReason")
+                if finish_reason and finish_reason not in ("STOP",):
+                    return None
                 parts = candidates[0].get("content", {}).get("parts", [])
-                if parts and "text" in parts[0]:
-                    return parts[0]["text"]
+                text_chunks = [
+                    p["text"]
+                    for p in parts
+                    if isinstance(p, dict) and p.get("text") and not p.get("thought")
+                ]
+                joined = "".join(text_chunks).strip()
+                return joined or None
         return None
     except Exception:
         return None
+
+
+def _finalize_ai_reply(
+    gemini_prompt: str,
+    local_reply: str,
+    required_any: Optional[List[str]] = None,
+    required_all: Optional[List[str]] = None,
+) -> tuple[str, str]:
+    """Return Gemini response only when complete and grounded in expected facts."""
+    gemini_text = generate_gemini_response(gemini_prompt)
+    if gemini_text:
+        has_all = not required_all or all(tok in gemini_text for tok in required_all)
+        has_any = not required_any or any(tok in gemini_text for tok in required_any)
+        if has_all and has_any:
+            return gemini_text, "gemini-2.5-flash"
+    return local_reply, "local-rules-engine"
 
 
 def _extract_mutation_with_gemini(
@@ -1588,8 +1612,13 @@ def _extract_mutation_with_gemini(
                 .get("content", {})
                 .get("parts", [])
             )
-            if parts and "text" in parts[0]:
-                parsed = json.loads(parts[0]["text"])
+            text_chunks = [
+                p["text"]
+                for p in parts
+                if isinstance(p, dict) and p.get("text") and not p.get("thought")
+            ]
+            if text_chunks:
+                parsed = json.loads("".join(text_chunks).strip())
                 if isinstance(parsed, dict):
                     return parsed
     except Exception:
@@ -1664,6 +1693,19 @@ def _detect_mutation_kind(
         return None
     has_student_match, _ = _resolve_student_target(q, all_students)
     has_course_match = _resolve_course_target(q, all_courses)
+
+    if (
+        re.search(
+            r"\b(send|dispatch|broadcast|forward|notify|deliver)\b.*\b(notice|circular|warning|alert|message|msg|text|whatsapp)\b",
+            q,
+        )
+        or re.search(
+            r"\b(send|broadcast|message|msg|notify|text|forward)\b.*(?<!\d)(?:\+?91[\s-]?|0)?[6-9]\d{4}[\s-]?\d{5}(?!\d)",
+            q,
+        )
+        or re.search(r"\bbroadcast\b", q)
+    ):
+        return "send_whatsapp_broadcast"
 
     if re.search(r"\b(delete|remove)\b.*\b(student)\b", q) or (
         re.search(r"\b(delete|remove)\b", q) and has_student_match is not None and not re.search(r"\b(course|subject)\b", q)
@@ -2054,11 +2096,183 @@ def _ai_course_mutation(db: Session, kind: str, message: str) -> AIChatResponse:
     )
 
 
+def _build_notice_template_text(db: Session, message_lower: str) -> tuple[str, str]:
+    """Build deterministic departmental notice templates from live database context."""
+    if any(k in message_lower for k in ["exam form", "form", "late fee", "examination"]):
+        text = (
+            f"📢 *JAMIA HAMDARD — SEST DEPT OF CSE*\n"
+            f"*Ref:* DEMO/CSE/2026/NOT-884\n\n"
+            f"All registered students of B.Tech CSE 7th Semester are informed regarding *End-Term Examination Form Submission*:\n"
+            f"1. *Deadline (without late fee):* 30 Nov 2026 (5:00 PM)\n"
+            f"2. *Late Window:* 01 Dec – 03 Dec 2026 (₹1,000 fine)\n"
+            f"3. *Mandatory Prerequisite:* Minimum 75.0% attendance (Ordinance 15)."
+        )
+        return text, "draft_exam_form_notice"
+    if any(k in message_lower for k in ["marksheet", "grade card", "result", "pickup", "room 204"]):
+        text = (
+            f"📄 *NOTICE: MARKSHEET COLLECTION WINDOW*\n"
+            f"*JAMIA HAMDARD — SEST DEPT OF CSE*\n\n"
+            f"Verified semester grade sheets are available for collection:\n"
+            f"📍 *Location:* Room 204, SEST 2nd Floor\n"
+            f"⏰ *Timings:* Mon–Fri, 10:00 AM – 03:00 PM\n"
+            f"🪪 *Bring:* Original Student ID Card & No-Dues Clearance Slip."
+        )
+        return text, "draft_marksheet_collection_notice"
+    analytics = compute_department_analytics(db)
+    short_names = ", ".join(
+        f"{s['name']} ({s['overall_attendance']}%)" for s in analytics.shortage_students
+    ) or "None"
+    text = (
+        f"🚨 *OFFICIAL ATTENDANCE SHORTAGE WARNING (Ordinance 15)*\n"
+        f"*JAMIA HAMDARD — SEST DEPT OF CSE*\n\n"
+        f"Minimum *75.0% attendance* is mandatory for B.Tech End-Term Examinations.\n"
+        f"Current Shortage Student(s): *{short_names}*.\n"
+        f"Please meet the Course Coordinator (Ms. Gautami Tripathi) immediately."
+    )
+    return text, "draft_attendance_warning_notice"
+
+
+def _extract_target_phones_and_custom_body(message: str) -> tuple[List[str], Optional[str]]:
+    """Extract target Indian WhatsApp numbers and explicit custom text after ':' or quotes."""
+    phone_matches = re.findall(r"(?<!\d)(?:\+?91[\s-]?|0)?([6-9]\d{4}[\s-]?\d{5})(?!\d)", message)
+    phones: List[str] = []
+    for raw_p in phone_matches:
+        norm = normalize_phone_digits(raw_p)
+        if len(norm) == 10:
+            norm = f"91{norm}"
+        if norm and norm not in phones:
+            phones.append(norm)
+
+    if not phones:
+        demo_raw = os.getenv("WHATSAPP_BROADCAST_RECIPIENTS") or os.getenv("WHATSAPP_DEMO_RECIPIENTS", "918076149043")
+        for entry in demo_raw.split(","):
+            norm = normalize_phone_digits(entry)
+            if len(norm) == 10:
+                norm = f"91{norm}"
+            if norm and not is_whatsapp_admin(norm) and norm not in phones:
+                phones.append(norm)
+        if not phones:
+            for entry in demo_raw.split(","):
+                norm = normalize_phone_digits(entry)
+                if len(norm) == 10:
+                    norm = f"91{norm}"
+                if norm and norm not in phones:
+                    phones.append(norm)
+
+    quote_m = re.search(r'"([^"]{2,})"|\'([^\']{2,})\'', message)
+    colon_m = re.search(r":\s*(.+)$", message, re.DOTALL)
+    saying_m = re.search(r"\b(?:saying|that)\s+(.+)$", message, re.IGNORECASE | re.DOTALL)
+
+    candidates: List[Tuple[int, str]] = []
+    if colon_m and len(colon_m.group(1).strip()) >= 2:
+        candidates.append((colon_m.start(), colon_m.group(1).strip()))
+    if quote_m:
+        candidates.append((quote_m.start(), (quote_m.group(1) or quote_m.group(2)).strip()))
+    if saying_m and len(saying_m.group(1).strip()) >= 2:
+        candidates.append((saying_m.start(), saying_m.group(1).strip()))
+
+    custom_text: Optional[str] = None
+    if candidates:
+        candidates.sort(key=lambda item: item[0])
+        custom_text = candidates[0][1]
+        if (
+            len(custom_text) >= 4
+            and custom_text[0] == custom_text[-1]
+            and custom_text[0] in ('"', "'")
+        ):
+            custom_text = custom_text[1:-1].strip()
+    return phones, custom_text
+
+
+def _ai_send_whatsapp_broadcast(db: Session, message: str) -> AIChatResponse:
+    """Allow authorized Faculty Admin to send custom texts or pre-drafted circulars via WhatsApp."""
+    q = message.lower()
+    phones, custom_text = _extract_target_phones_and_custom_body(message)
+    if not phones:
+        return AIChatResponse(
+            reply="⚠️ Specify a target phone number (e.g., `Send exam form notice to 8076149043`).",
+            tool_called="ai_send_whatsapp_broadcast",
+            model_used="local-rules-engine",
+        )
+
+    is_predrafted = any(
+        k in q
+        for k in [
+            "exam form",
+            "late fee",
+            "marksheet",
+            "grade card",
+            "pickup",
+            "room 204",
+            "shortage",
+            "debarred",
+            "attendance",
+            "75",
+        ]
+    )
+
+    if custom_text:
+        body_to_send = f"📢 *Message from Jamia Hamdard CSE Faculty Admin:*\n\n{custom_text}"
+        kind_label = "custom_direct_message"
+    elif is_predrafted:
+        body_to_send, kind_label = _build_notice_template_text(db, q)
+    else:
+        topic = re.sub(r"(?<!\d)(?:\+?91[\s-]?|0)?[6-9]\d{4}[\s-]?\d{5}(?!\d)", " ", message)
+        topic = re.sub(
+            r"\b(please|send|dispatch|broadcast|forward|notify|deliver|message|msg|text|whatsapp|notice|circular|to|on|number|all|students|verified|about|regarding)\b",
+            " ",
+            topic,
+            flags=re.IGNORECASE,
+        )
+        topic = re.sub(r"\s+", " ", topic).strip(" :-,.")
+        if len(topic) < 2:
+            body_to_send, kind_label = _build_notice_template_text(db, q)
+        else:
+            gem_draft = generate_gemini_response(
+                f"Write a concise, polite WhatsApp departmental notice for Jamia Hamdard B.Tech CSE about: {topic}. Keep under 8 lines."
+            )
+            body_to_send = gem_draft or f"📢 *JAMIA HAMDARD — SEST DEPT OF CSE*\n\n*Notice:* {topic}"
+            kind_label = "ai_custom_broadcast"
+
+    results = [send_meta_whatsapp_text_sync(p, body_to_send) for p in phones]
+    sent_count = sum(1 for r in results if r["ok"])
+    failed_count = len(results) - sent_count
+
+    status_lines = []
+    for r in results:
+        if r["ok"]:
+            status_lines.append(f"- `{r['recipient']}`: ✅ **DELIVERED** (`HTTP {r['status_code']}`)")
+        else:
+            status_lines.append(
+                f"- `{r['recipient']}`: ❌ **FAILED** (`{r['status_code']}` — recipient may need to send 'hi' first to open 24h Meta window)"
+            )
+
+    preview = body_to_send if len(body_to_send) <= 280 else f"{body_to_send[:277]}..."
+    return AIChatResponse(
+        reply=(
+            f"📤 **WhatsApp Broadcast Executed ({sent_count} sent, {failed_count} failed)**\n\n"
+            + "\n".join(status_lines)
+            + f"\n\n**Dispatched Content ({kind_label}):**\n{preview}"
+        ),
+        tool_called="ai_send_whatsapp_broadcast",
+        tool_data={
+            "kind": kind_label,
+            "recipients": phones,
+            "sent_count": sent_count,
+            "failed_count": failed_count,
+            "delivery_results": results,
+        },
+        model_used="local-rules-engine",
+    )
+
+
 def _execute_ai_mutation(
     db: Session, kind: str, message: str, all_students: List[StudentDB]
 ) -> AIChatResponse:
-    """Execute an authorized faculty database write command with full schema validation."""
+    """Execute an authorized faculty database or broadcast write command with full validation."""
     try:
+        if kind == "send_whatsapp_broadcast":
+            return _ai_send_whatsapp_broadcast(db, message)
         if kind == "add_student":
             return _ai_add_student(db, message, all_students)
         if kind == "delete_student":
@@ -2159,9 +2373,8 @@ def run_ai_tool_calling_agent(
             f"User Question: {message}\n"
             f"Provide a clear summary citing the exact students and the configured 75% (Ordinance 15 demo) threshold."
         )
-        gemini_text = generate_gemini_response(gemini_prompt)
-        final_reply = gemini_text if gemini_text else local_reply
-        model_name = "gemini-2.5-flash" if gemini_text else "local-rules-engine"
+        short_req = [shortage_list[0]["name"].split()[0]] if shortage_list else []
+        final_reply, model_name = _finalize_ai_reply(gemini_prompt, local_reply, short_req)
 
         return AIChatResponse(
             reply=final_reply,
@@ -2228,9 +2441,11 @@ def run_ai_tool_calling_agent(
                 f"User Question: {message}\n"
                 f"Explain the attendance recovery plan clearly with mathematical details."
             )
-            gemini_text = generate_gemini_response(gemini_prompt)
-            final_reply = gemini_text if gemini_text else local_reply
-            model_name = "gemini-2.5-flash" if gemini_text else "local-rules-engine"
+            final_reply, model_name = _finalize_ai_reply(
+                gemini_prompt,
+                local_reply,
+                [str(rec.overall_attendance_percentage)],
+            )
 
             return AIChatResponse(
                 reply=final_reply,
@@ -2251,46 +2466,7 @@ def run_ai_tool_calling_agent(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Drafting departmental circulars is restricted to faculty accounts",
             )
-        if any(k in q for k in ["exam form", "form", "late fee", "examination"]):
-            local_reply = (
-                f"📢 **SAMPLE DEPARTMENTAL CIRCULAR (DEMO TEMPLATE)**\n\n"
-                f"**JAMIA HAMDARD**\n"
-                f"*School of Engineering Sciences & Technology (SEST)*\n"
-                f"**Department of Computer Science & Engineering**\n\n"
-                f"**Demo Ref No:** DEMO/CSE/2026/NOT-884  \n"
-                f"**Date:** {datetime.now().strftime('%d %B %Y')}  \n"
-                f"**Subject:** Sample Notice: End-Term Examination Form Window (Illustrative)\n\n"
-                f"---\n\n"
-                f"Illustrative notice template for **End-Term Examination Form Submission**.\n\n"
-                f"1. **Sample Deadline without Late Fee:** **30th November 2026 (5:00 PM)**\n"
-                f"2. **Sample Late Submission Window:** **01st Dec – 03rd Dec 2026** *(Illustrative ₹1,000 Late Fine)*\n"
-                f"3. **Configured Prerequisite:** Minimum **75% Attendance** (illustrative demo threshold) and clearance view.\n\n"
-                f"> *Note: Placeholder circular text generated for academic software demonstration.*"
-            )
-            tool_name = "draft_exam_form_notice"
-        elif any(k in q for k in ["marksheet", "grade card", "result", "pickup", "room 204"]):
-            local_reply = (
-                f"📄 **SAMPLE NOTICE: MARKSHEET COLLECTION (DEMO TEMPLATE)**\n\n"
-                f"**JAMIA HAMDARD — SEST CSE OFFICE**\n\n"
-                f"**Demo Ref No:** DEMO/CSE/2026/MRK-102  \n"
-                f"**Subject:** Illustrative Distribution Notice for Semester Grade Sheets\n\n"
-                f"---\n\n"
-                f"Illustrative placeholder notice for physical marksheet collection:\n\n"
-                f"📍 **Sample Location:** Departmental Office (Placeholder), SEST  \n"
-                f"⏰ **Sample Timings:** Monday to Friday, 10:00 AM – 03:00 PM  \n"
-                f"🪪 **Placeholder Checklist:** Student ID Card & Clearance Slip\n\n"
-                f"> *Note: Placeholder circular text generated for academic software demonstration.*"
-            )
-            tool_name = "draft_marksheet_collection_notice"
-        else:
-            local_reply = (
-                f"🚨 **SAMPLE NOTICE: 75% ATTENDANCE SHORTAGE WARNING (DEMO TEMPLATE)**\n\n"
-                f"**JAMIA HAMDARD — SEST DEPT OF CSE**\n\n"
-                f"Illustrative warning template for students below the configured 75% attendance threshold "
-                f"(demonstration Ordinance 15 rule).\n\n"
-                f"> *Note: Placeholder circular text generated for academic software demonstration.*"
-            )
-            tool_name = "draft_attendance_warning_notice"
+        local_reply, tool_name = _build_notice_template_text(db, q)
 
         gemini_prompt = (
             f"Draft an illustrative sample departmental circular template for:\n"
@@ -2298,9 +2474,7 @@ def run_ai_tool_calling_agent(
             f"User request: {message}\n"
             f"Label it clearly as an illustrative demonstration template mentioning Jamia Hamdard and the configured 75% (demo Ordinance 15) threshold."
         )
-        gemini_text = generate_gemini_response(gemini_prompt)
-        final_reply = gemini_text if gemini_text else local_reply
-        model_name = "gemini-2.5-flash" if gemini_text else "local-rules-engine"
+        final_reply, model_name = _finalize_ai_reply(gemini_prompt, local_reply, ["75"])
 
         return AIChatResponse(
             reply=final_reply,
@@ -2354,9 +2528,12 @@ def run_ai_tool_calling_agent(
             f"Courses: {[e.model_dump() for e in sc.enrollments]}\n"
             f"User Question: {message}"
         )
-        gemini_text = generate_gemini_response(gemini_prompt)
-        final_reply = gemini_text if gemini_text else local_reply
-        model_name = "gemini-2.5-flash" if gemini_text else "local-rules-engine"
+        final_reply, model_name = _finalize_ai_reply(
+            gemini_prompt,
+            local_reply,
+            required_any=[str(sc.sgpa), f"{sc.sgpa:.2f}"],
+            required_all=[s.name],
+        )
 
         suggestions = (
             ["Calculate my attendance recovery", "Show my marks and SGPA", "View illustrative academic rules"]
@@ -2404,9 +2581,9 @@ def run_ai_tool_calling_agent(
             f"Eligible: {analytics.eligible_count}, Shortage: {analytics.shortage_count}\n"
             f"User Question: {message}"
         )
-        gemini_text = generate_gemini_response(gemini_prompt)
-        final_reply = gemini_text if gemini_text else local_reply
-        model_name = "gemini-2.5-flash" if gemini_text else "local-rules-engine"
+        final_reply, model_name = _finalize_ai_reply(
+            gemini_prompt, local_reply, [str(analytics.average_sgpa)]
+        )
 
         return AIChatResponse(
             reply=final_reply,
@@ -2444,9 +2621,7 @@ def run_ai_tool_calling_agent(
             f"- Grade Scale: O=10 (>=90), A+=9 (>=80), A=8 (>=70), B+=7 (>=60), B=6 (>=50), P=5 (>=40), F=0 (<40)\n\n"
             f"User Question: {message}"
         )
-    gemini_text = generate_gemini_response(gemini_prompt)
-    final_reply = gemini_text if gemini_text else local_reply
-    model_name = "gemini-2.5-flash" if gemini_text else "local-rules-engine"
+    final_reply, model_name = _finalize_ai_reply(gemini_prompt, local_reply)
 
     faq_suggestions = (
         ["Show my marks and SGPA", "Calculate my attendance recovery", "What is the illustrative grading scale?"]
@@ -2739,21 +2914,22 @@ def is_whatsapp_admin(sender_number: str) -> bool:
     return False
 
 
-async def send_meta_whatsapp_text(
+def _prepare_meta_send_request(
     recipient_phone: str, body: str, phone_number_id_override: Optional[str] = None
-) -> dict:
-    """Send a text message via Meta WhatsApp Cloud API Graph v21.0."""
+) -> tuple[str, dict, dict, Optional[dict]]:
+    """Build Meta Graph API URL/headers/payload or return an immediate error result."""
     load_dotenv(override=True)
     meta_token = os.getenv("META_WHATSAPP_TOKEN") or os.getenv("WHATSAPP_TOKEN")
     phone_id = phone_number_id_override or os.getenv("META_PHONE_NUMBER_ID")
     recipient = normalize_phone_digits(recipient_phone)
     if not (meta_token and phone_id and recipient):
-        return {
+        err = {
             "recipient": recipient or recipient_phone,
             "ok": False,
             "status_code": 0,
             "detail": "Missing META_WHATSAPP_TOKEN, META_PHONE_NUMBER_ID, or valid recipient phone.",
         }
+        return "", {}, {}, err
     graph_url = f"https://graph.facebook.com/v21.0/{phone_id}/messages"
     headers = {
         "Authorization": f"Bearer {meta_token}",
@@ -2765,6 +2941,43 @@ async def send_meta_whatsapp_text(
         "type": "text",
         "text": {"body": body},
     }
+    return graph_url, headers, payload, None
+
+
+def send_meta_whatsapp_text_sync(
+    recipient_phone: str, body: str, phone_number_id_override: Optional[str] = None
+) -> dict:
+    """Synchronous Meta Graph API sender safe for sync handlers inside an active event loop."""
+    graph_url, headers, payload, err = _prepare_meta_send_request(
+        recipient_phone, body, phone_number_id_override
+    )
+    if err:
+        return err
+    recipient = payload["to"]
+    try:
+        resp = requests.post(graph_url, headers=headers, json=payload, timeout=15)
+        print(f"[Meta Cloud API] Sent message to {recipient}, status: {resp.status_code}, response: {resp.text}")
+        return {
+            "recipient": recipient,
+            "ok": 200 <= resp.status_code < 300,
+            "status_code": resp.status_code,
+            "detail": resp.text,
+        }
+    except Exception as e:
+        print(f"[Meta Cloud API Error] Failed to send message: {e}")
+        return {"recipient": recipient, "ok": False, "status_code": 0, "detail": str(e)}
+
+
+async def send_meta_whatsapp_text(
+    recipient_phone: str, body: str, phone_number_id_override: Optional[str] = None
+) -> dict:
+    """Send a text message asynchronously via Meta WhatsApp Cloud API Graph v21.0."""
+    graph_url, headers, payload, err = _prepare_meta_send_request(
+        recipient_phone, body, phone_number_id_override
+    )
+    if err:
+        return err
+    recipient = payload["to"]
     try:
         async with httpx.AsyncClient(timeout=15.0) as http_client:
             resp = await http_client.post(graph_url, headers=headers, json=payload)

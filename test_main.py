@@ -664,6 +664,81 @@ def test_35_broadcast_endpoint_rbac_and_filtering(monkeypatch):
     assert data["sent_count"] == 1
 
 
+# TC-36: WhatsApp Admin can send direct custom messages & pre-drafted notices to another phone (blocked for non-admin/student)
+def test_36_whatsapp_admin_direct_send_and_broadcast_rbac(monkeypatch):
+    import main as main_mod
+
+    dispatched = []
+
+    def fake_send_sync(recipient_phone: str, body: str, phone_number_id_override=None):
+        dispatched.append((recipient_phone, body))
+        return {"recipient": recipient_phone, "ok": True, "status_code": 200, "detail": '{"messages":[{"id":"mock"}]}'}
+
+    monkeypatch.setattr(main_mod, "send_meta_whatsapp_text_sync", fake_send_sync)
+
+    # 1. Read-only phone (8076149043) MUST NOT be able to broadcast messages
+    res_ro = client.post(
+        "/webhook/whatsapp?format=json",
+        json={"Body": "Send message to 919334049043: Hack attempt", "From": "918076149043"},
+    )
+    assert res_ro.status_code == 200
+    assert res_ro.json()["tool_called"] == "rbac_write_blocked"
+    assert len(dispatched) == 0
+
+    # 2. Logged-in student on web MUST get HTTP 403
+    student_headers = get_auth_headers("aarav", "student123")
+    res_st = client.post(
+        "/ai/chat",
+        headers=student_headers,
+        json={"message": "Send exam form notice to 8076149043"},
+    )
+    assert res_st.status_code == 403
+    assert len(dispatched) == 0
+
+    # 3. Admin phone (919334049043) sends a direct custom message to 8076149043
+    res_custom = client.post(
+        "/webhook/whatsapp?format=json",
+        json={"Body": "Send message to 8076149043: Lab moved to Room 302", "From": "919334049043"},
+    )
+    assert res_custom.status_code == 200
+    d1 = res_custom.json()
+    assert d1["tool_called"] == "ai_send_whatsapp_broadcast"
+    assert len(dispatched) == 1
+    assert dispatched[0][0] == "918076149043"
+    assert "Lab moved to Room 302" in dispatched[0][1]
+
+    # 4. Admin phone sends a pre-drafted Exam Form Notice to 8076149043
+    res_notice = client.post(
+        "/webhook/whatsapp?format=json",
+        json={"Body": "Send exam form notice to 8076149043", "From": "919334049043"},
+    )
+    assert res_notice.status_code == 200
+    assert len(dispatched) == 2
+    assert dispatched[1][0] == "918076149043"
+    assert "End-Term Examination Form Submission" in dispatched[1][1]
+
+    # 5. Admin phone handles WhatsApp-formatted +91 80761 49043 for live shortage warning
+    res_fmt = client.post(
+        "/webhook/whatsapp?format=json",
+        json={"Body": "Send shortage warning to +91 80761 49043", "From": "919334049043"},
+    )
+    assert res_fmt.status_code == 200
+    assert len(dispatched) == 3
+    assert dispatched[2][0] == "918076149043"
+    assert "OFFICIAL ATTENDANCE SHORTAGE WARNING" in dispatched[2][1]
+
+    # 6. Admin phone handles hyphenated number + short quoted body with internal colon
+    res_short = client.post(
+        "/webhook/whatsapp?format=json",
+        json={"Body": 'Send message to 80761-49043 saying "Note: Hi"', "From": "919334049043"},
+    )
+    assert res_short.status_code == 200
+    assert len(dispatched) == 4
+    assert dispatched[3][0] == "918076149043"
+    assert dispatched[3][1].endswith("Note: Hi")
+
+
+
 
 
 

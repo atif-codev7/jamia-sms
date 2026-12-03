@@ -6,7 +6,7 @@
 [![SQLAlchemy](https://img.shields.io/badge/SQLAlchemy-2.0%2B-D71F00.svg)](https://www.sqlalchemy.org/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-18-336791.svg)](https://www.postgresql.org/)
 [![Railway](https://img.shields.io/badge/Deployed%20on-Railway-0B0D0E.svg)](https://railway.com/)
-[![Pytest](https://img.shields.io/badge/Pytest-35%2F35%20Passed-brightgreen.svg)](https://pytest.org/)
+[![Pytest](https://img.shields.io/badge/Pytest-36%2F36%20Passed-brightgreen.svg)](https://pytest.org/)
 
 **B.Tech Computer Science & Engineering — 7th Semester (Capstone Project-II: BTCSE 701, 6 Credits)**  
 *Department of Computer Science & Engineering, School of Engineering Sciences & Technology (SEST)*  
@@ -73,7 +73,7 @@ graph TD
 
 ---
 
-## 🧪 Automated Testing Suite (35/35 Passed)
+## 🧪 Automated Testing Suite (36/36 Passed)
 
 The project includes an automated Pytest test suite ([test_main.py](test_main.py)) verifying all functional, mathematical, security, RBAC, and webhook behaviors:
 
@@ -114,6 +114,7 @@ The project includes an automated Pytest test suite ([test_main.py](test_main.py
 | `TC-33` | WhatsApp Admin Marks & Att | Admin marks attendance and updates marks with validation | ✅ PASS |
 | `TC-34` | Web AI Mutation RBAC | Student blocked (`403`) on write commands; Faculty succeeds | ✅ PASS |
 | `TC-35` | Live Broadcast Endpoint | Faculty-only filtering & Meta WhatsApp Cloud dispatch | ✅ PASS |
+| `TC-36` | Direct Chat Broadcast | Admin `919334049043` relays messages/notices via chat; non-admin blocked | ✅ PASS |
 
 ---
 

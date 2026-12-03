@@ -975,7 +975,8 @@ elif st.session_state.auth["role"] == "faculty":
 
         st.caption(
             "Admin task examples: `Add student Kabir Khan enrollment ENR-2023-105` · "
-            "`Mark Diya Patel present in BTCSE-704` · `Update Diya Patel internal 35 in BTCSE-704` · `Delete student ENR-2023-105`"
+            "`Mark Diya Patel present in BTCSE-704` · `Send exam form notice to 8076149043` · "
+            "`Send message to 8076149043: Tomorrow lab is at 10 AM` · `Delete student ENR-2023-105`"
         )
 
         if "chat_messages" not in st.session_state:
