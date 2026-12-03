@@ -1,4 +1,5 @@
 from datetime import datetime
+import hashlib
 import math
 import os
 import pandas as pd
@@ -914,11 +915,7 @@ elif st.session_state.auth["role"] == "faculty":
             st.markdown("**2. AI Live Preview & Notice Content**")
             if selected_tpl is not None:
                 default_notice = selected_tpl["body"]
-                area_key = f"broadcast_circular_{selected_tpl['tool_name']}"
-                sig_key = f"sig_{area_key}"
-                if st.session_state.get(sig_key) != default_notice:
-                    st.session_state[sig_key] = default_notice
-                    st.session_state[area_key] = default_notice
+                tpl_id = selected_tpl["tool_name"]
             else:
                 custom_topic = st.text_input(
                     "Custom Notice Topic",
@@ -932,12 +929,19 @@ elif st.session_state.auth["role"] == "faculty":
                             json={"message": f"Draft circular notice: {custom_topic}"},
                         )
                         if draft_res.status_code == 200:
-                            st.session_state["broadcast_circular_custom"] = draft_res.json()["reply"]
-                area_key = "broadcast_circular_custom"
-                if area_key not in st.session_state:
-                    st.session_state[area_key] = "Draft custom departmental notice here..."
+                            st.session_state["custom_notice_draft"] = draft_res.json()["reply"]
+                default_notice = st.session_state.get(
+                    "custom_notice_draft", "Draft custom departmental notice here..."
+                )
+                tpl_id = "custom"
 
-            edited_notice = st.text_area("Editable Circular Text", height=220, key=area_key)
+            body_hash = hashlib.md5(default_notice.encode("utf-8")).hexdigest()[:8]
+            edited_notice = st.text_area(
+                "Editable Circular Text",
+                value=default_notice,
+                height=220,
+                key=f"broadcast_circular_{tpl_id}_{body_hash}",
+            )
             wa_recipients_raw = ""
             if "WhatsApp" in channel:
                 wa_recipients_raw = st.text_input(
