@@ -807,6 +807,85 @@ def test_37_college_group_notice_templates_and_drafting(monkeypatch):
     assert "LAB SUBMISSION ALERT" not in dispatched[1][1]
 
 
+# TC-38: Personal student records (marks, SGPA, shortages, recovery) NEVER leave server to Gemini
+def test_38_personal_student_queries_never_send_pii_to_gemini(monkeypatch):
+    import main as main_mod
+
+    gemini_prompts = []
+
+    def fake_gemini(prompt: str, system_instruction: str = main_mod.JAMIA_SYSTEM_PROMPT):
+        gemini_prompts.append(prompt)
+        return "Mock Jamia Hamdard general rule/notice reply."
+
+    monkeypatch.setattr(main_mod, "generate_gemini_response", fake_gemini)
+
+    fac_headers = get_auth_headers("faculty", "faculty123")
+    stu_headers = get_auth_headers("aarav", "student123")
+
+    # 1. WhatsApp scorecard lookup stays strictly local to backend server
+    r1 = client.post(
+        "/webhook/whatsapp?format=json",
+        json={"Body": "What is Aarav's SGPA?", "From": "918076149043"},
+    )
+    assert r1.status_code == 200
+    assert "Aarav Sharma" in r1.json()["reply"]
+    assert "9.09" in r1.json()["reply"]
+
+    # 2. Web student self scorecard stays strictly local
+    r2 = client.post(
+        "/ai/chat",
+        headers=stu_headers,
+        json={"message": "Show my marks and SGPA"},
+    )
+    assert r2.status_code == 200
+    assert r2.json()["model_used"] == "local-rules-engine"
+    assert "9.09" in r2.json()["reply"]
+
+    # 3. Faculty shortage watchlist stays strictly local (no student names sent to Gemini)
+    r3 = client.post(
+        "/ai/chat",
+        headers=fac_headers,
+        json={"message": "Who is debarred due to attendance shortage?"},
+    )
+    assert r3.status_code == 200
+    assert r3.json()["model_used"] == "local-rules-engine"
+    assert "Diya Patel" in r3.json()["reply"]
+
+    # 4. Attendance recovery calculation stays strictly local
+    r4 = client.post(
+        "/webhook/whatsapp?format=json",
+        json={"Body": "How many classes does Diya need to reach 75%?", "From": "919334049043"},
+    )
+    assert r4.status_code == 200
+    assert "Diya Patel" in r4.json()["reply"]
+    assert "24" in r4.json()["reply"]
+
+    # Prove zero personal queries called Gemini
+    assert len(gemini_prompts) == 0
+
+    # 5. Non-personal general FAQ & custom notice drafting still use Gemini without student PII
+    r5 = client.post(
+        "/ai/chat",
+        headers=stu_headers,
+        json={"message": "What is the illustrative grading scale?"},
+    )
+    assert r5.status_code == 200
+    assert len(gemini_prompts) == 1
+
+    r6 = client.post(
+        "/ai/chat",
+        headers=fac_headers,
+        json={"message": "Draft circular notice: Annual Tech Fest tomorrow"},
+    )
+    assert r6.status_code == 200
+    assert len(gemini_prompts) == 2
+
+    for prompt_text in gemini_prompts:
+        assert "Aarav Sharma" not in prompt_text
+        assert "Diya Patel" not in prompt_text
+        assert "ENR-2023" not in prompt_text
+
+
 
 
 

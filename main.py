@@ -1579,20 +1579,18 @@ def _finalize_ai_reply(
 
 
 def _extract_mutation_with_gemini(
-    message: str, all_students: List[StudentDB], all_courses: List[CourseDB]
+    message: str, all_courses: List[CourseDB]
 ) -> Optional[dict]:
-    """Use Gemini structured JSON extraction as fallback for natural-language write commands."""
+    """Use Gemini structured JSON extraction as fallback for natural-language write commands without sending DB student PII."""
     api_key = os.getenv("GEMINI_API_KEY", GEMINI_API_KEY)
     if not api_key:
         return None
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={api_key}"
-    student_hints = [f"{s.name} ({s.enrollment_no})" for s in all_students]
     course_hints = [f"{c.code}: {c.title}" for c in all_courses]
     prompt = (
         "Extract a single database command from this message as strict JSON. "
         "Allowed actions: add_student, delete_student, add_course, delete_course, "
         "enroll_student, mark_attendance, update_marks.\n"
-        f"Existing students: {student_hints}\n"
         f"Existing courses: {course_hints}\n"
         f"User message: {message}\n"
         "Return JSON keys only (null if absent): "
@@ -1772,7 +1770,7 @@ def _ai_add_student(db: Session, message: str, all_students: List[StudentDB]) ->
     candidate_name = re.sub(r"\s+", " ", candidate_name).strip()
 
     if len(candidate_name) < 2:
-        gem = _extract_mutation_with_gemini(message, all_students, db.query(CourseDB).all())
+        gem = _extract_mutation_with_gemini(message, db.query(CourseDB).all())
         if gem:
             candidate_name = (gem.get("student_name") or "").strip()
             enr_val = enr_val or ((gem.get("enrollment_no") or "").strip().upper() or None)
@@ -1883,7 +1881,7 @@ def _ai_mark_attendance(db: Session, message: str, all_students: List[StudentDB]
         )
 
     if not student or not course:
-        gem = _extract_mutation_with_gemini(message, all_students, all_courses)
+        gem = _extract_mutation_with_gemini(message, all_courses)
         if gem:
             if not student:
                 student, _ = _resolve_student_target(
@@ -1961,7 +1959,7 @@ def _ai_update_marks(db: Session, message: str, all_students: List[StudentDB]) -
     ext_m = re.search(r"\bexternal(?:\s*marks?)?\s*(?:to|=|:|\s)\s*(-?\d+(?:\.\d+)?)", q)
 
     if not student or not course or (not int_m and not ext_m):
-        gem = _extract_mutation_with_gemini(message, all_students, all_courses)
+        gem = _extract_mutation_with_gemini(message, all_courses)
         if gem:
             if not student:
                 student, _ = _resolve_student_target(
@@ -2568,20 +2566,12 @@ def run_ai_tool_calling_agent(
                 local_reply += f"  • *{c['code']} ({c['title']})*: {c['attended']}/{c['held']} classes (**{c['pct']}%**) ➔ *Needs {needed} consecutive lectures to recover.*\n"
         local_reply += "\n> ⚠️ *Illustrative Demo Policy: Flagged students would report to the course coordinator.*"
 
-        gemini_prompt = (
-            f"Live Database Query Result:\n"
-            f"Students below 75% under illustrative Ordinance 15 demo rule: {shortage_list}\n\n"
-            f"User Question: {message}\n"
-            f"Provide a clear summary citing the exact students and the configured 75% (Ordinance 15 demo) threshold."
-        )
-        short_req = [shortage_list[0]["name"].split()[0]] if shortage_list else []
-        final_reply, model_name = _finalize_ai_reply(gemini_prompt, local_reply, short_req)
-
+        # Personal/shortage student records are formatted strictly on our server without sending student PII to external Gemini.
         return AIChatResponse(
-            reply=final_reply,
+            reply=local_reply,
             tool_called="query_attendance_shortages",
             tool_data={"shortage_count": len(shortage_list), "students": shortage_list},
-            model_used=model_name,
+            model_used="local-rules-engine",
             suggestions=[
                 "Calculate attendance recovery for Diya Patel",
                 "Draft official shortage warning notice",
@@ -2633,26 +2623,12 @@ def run_ai_tool_calling_agent(
             else:
                 local_reply += f"\n👉 **Overall Verdict:** Student is fully eligible. Total attendance buffer: **{rec.overall_buffer_can_miss} classes**."
 
-            gemini_prompt = (
-                f"Student Attendance Recovery Query:\n"
-                f"Student: {rec.student_name} ({rec.enrollment_no}), Overall: {rec.overall_attendance_percentage}% ({rec.overall_attendance_eligibility})\n"
-                f"Consecutive Lectures Needed: {rec.overall_consecutive_needed}\n"
-                f"Course Breakdown: {[c.model_dump() for c in rec.courses]}\n"
-                f"Formula: x = ceil(3H - 4A)\n\n"
-                f"User Question: {message}\n"
-                f"Explain the attendance recovery plan clearly with mathematical details."
-            )
-            final_reply, model_name = _finalize_ai_reply(
-                gemini_prompt,
-                local_reply,
-                [str(rec.overall_attendance_percentage)],
-            )
-
+            # Individual attendance recovery is computed and formatted strictly on our server without sending student PII to Gemini.
             return AIChatResponse(
-                reply=final_reply,
+                reply=local_reply,
                 tool_called="calculate_attendance_recovery",
                 tool_data={"student_id": target_student.id, "needed": rec.overall_consecutive_needed},
-                model_used=model_name,
+                model_used="local-rules-engine",
                 suggestions=[
                     "Check Admit Card clearance status",
                     "Draft notice for this student",
@@ -2732,20 +2708,6 @@ def run_ai_tool_calling_agent(
                 f"Attendance: **{enr.classes_attended}/{enr.classes_held}** ({enr.attendance_percentage}%)\n"
             )
 
-        gemini_prompt = (
-            f"Student Scorecard Query:\n"
-            f"Name: {s.name}, Enrollment: {s.enrollment_no}, SGPA: {sc.sgpa}, Attendance: {sc.overall_attendance_percentage}%\n"
-            f"Status: {sc.overall_attendance_eligibility}\n"
-            f"Courses: {[e.model_dump() for e in sc.enrollments]}\n"
-            f"User Question: {message}"
-        )
-        final_reply, model_name = _finalize_ai_reply(
-            gemini_prompt,
-            local_reply,
-            required_any=[str(sc.sgpa), f"{sc.sgpa:.2f}"],
-            required_all=[s.name],
-        )
-
         suggestions = (
             ["Calculate my attendance recovery", "Show my marks and SGPA", "View illustrative academic rules"]
             if caller_role == "student"
@@ -2756,11 +2718,12 @@ def run_ai_tool_calling_agent(
             ]
         )
 
+        # Personal marksheets, SGPA, and attendance records stay strictly on our server and are never sent to external Gemini.
         return AIChatResponse(
-            reply=final_reply,
+            reply=local_reply,
             tool_called="query_student_scorecard",
             tool_data={"student_id": s.id, "sgpa": sc.sgpa, "attendance": sc.overall_attendance_percentage},
-            model_used=model_name,
+            model_used="local-rules-engine",
             suggestions=suggestions,
         )
 
