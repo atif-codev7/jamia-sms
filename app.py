@@ -836,7 +836,7 @@ elif st.session_state.auth["role"] == "faculty":
                         "All registered students of B.Tech CSE 7th Semester are informed regarding *End-Term Examination Form Submission*:\n"
                         "1. *Deadline (without late fee):* 30 Nov 2026 (5:00 PM)\n"
                         "2. *Late Window:* 01 Dec – 03 Dec 2026 (₹1,000 fine)\n"
-                        "3. *Mandatory Prerequisite:* Minimum 75.0% attendance (Ordinance 15)."
+                        "3. *Mandatory Prerequisite:* Minimum 75.0% attendance (Ordinance 15 demo rule)."
                     ),
                 },
                 {
@@ -844,7 +844,7 @@ elif st.session_state.auth["role"] == "faculty":
                     "group": "Replaces: Coordinator & Debarment Alerts",
                     "tool_name": "draft_attendance_warning_notice",
                     "body": (
-                        "*OFFICIAL ATTENDANCE SHORTAGE WARNING (Ordinance 15)*\n"
+                        "*OFFICIAL ATTENDANCE SHORTAGE WARNING (Ordinance 15 demo rule)*\n"
                         "*JAMIA HAMDARD — SEST DEPT OF CSE*\n\n"
                         "Minimum *75.0% attendance* is mandatory for B.Tech End-Term Examinations.\n"
                         f"Current Shortage Student(s): *{short_names}*.\n"

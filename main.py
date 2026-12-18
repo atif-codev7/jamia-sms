@@ -2082,7 +2082,7 @@ _STATIC_NOTICE_TEMPLATES: List[dict] = [
             "All registered students of B.Tech CSE 7th Semester are informed regarding *End-Term Examination Form Submission*:\n"
             "1. *Deadline (without late fee):* 30 Nov 2026 (5:00 PM)\n"
             "2. *Late Window:* 01 Dec – 03 Dec 2026 (₹1,000 fine)\n"
-            "3. *Mandatory Prerequisite:* Minimum 75.0% attendance (Ordinance 15)."
+            "3. *Mandatory Prerequisite:* Minimum 75.0% attendance (Ordinance 15 demo rule)."
         ),
     },
     {
@@ -2281,7 +2281,7 @@ def _build_shortage_warning_text(db: Session) -> str:
         f"{s['name']} ({s['overall_attendance']}%)" for s in analytics.shortage_students
     ) or "None"
     return (
-        f"*OFFICIAL ATTENDANCE SHORTAGE WARNING (Ordinance 15)*\n"
+        f"*OFFICIAL ATTENDANCE SHORTAGE WARNING (Ordinance 15 demo rule)*\n"
         f"*JAMIA HAMDARD — SEST DEPT OF CSE*\n\n"
         f"Minimum *75.0% attendance* is mandatory for B.Tech End-Term Examinations.\n"
         f"Current Shortage Student(s): *{short_names}*.\n"

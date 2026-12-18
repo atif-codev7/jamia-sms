@@ -36,6 +36,7 @@ def setup_clean_test_db():
         seed_fictional_data(db)
     yield
     Base.metadata.drop_all(bind=test_engine)
+    test_engine.dispose()
     if os.path.exists(TEST_DB_FILE):
         try:
             os.remove(TEST_DB_FILE)
